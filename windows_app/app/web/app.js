@@ -1981,9 +1981,41 @@ function startPlayer(kind, item, list) {
   playItem(item);
   armOsd();
 }
+function sleepMs(ms) { return new Promise(r => setTimeout(r, ms)); }
+/* The APK's mscore transmit handshake (LivePlayerActivity.playTV ->
+   notifyServerStartTransmmitPrg): POST GetLiveStart{name,mac}; ready!=0 plays
+   at once, else loader + GetLiveStatus polls every 2 s, up to 10. Deliberate
+   port difference: the APK toasts and REFUSES after 10 polls - some head-end
+   channels are always-on, so we log, toast and play anyway. */
+async function mscoreActivate(item) {
+  const name = (item && (item.name || nm(item))) || "";
+  if (!name) return true;
+  let r = null;
+  try { r = await apiPost("/api/live/start", { name: name }); } catch (e) {}
+  if (r && r.ready) return true;
+  const lt = $("#player-loading span");
+  if (lt) lt.textContent = (nm(item) || name) + " …";
+  for (let i = 0; i < 10; i++) {
+    await sleepMs(2000);
+    try { r = await apiPost("/api/live/status", { name: name }); } catch (e) {}
+    if (r && r.ready) { await sleepMs(2000); return true; }
+  }
+  toast(t("mscore_not_ready",
+    "هداند شروع پخش را تأیید نکرد؛ همان کانال همین‌طور امتحان می‌شود…"));
+  return false;
+}
 async function playItem(item, opts) {
   S.playerCtx.item = item;
   S._aoDone = false;
+  S._hlsRecov = false;
+  if (!(opts && opts.keepMode)) S.playerCtx.mode = "";
+  if (!(opts && opts.keepRetry)) S.playerCtx.mcRetried = false;
+  if (S.playerCtx.kind === "live" && !(opts && opts.keepHandshake) &&
+      (((S.settings || {}).protocol || "") + "").toLowerCase() === "mscore") {
+    /* BEFORE any play URL is built and before hls.js/ffmpeg start; the
+       start-watchdogs below are armed only after this returns. */
+    await mscoreActivate(item);
+  }
   const video = $("#video");
   stopVideo(false);
   $("#player-loading").style.display = "flex";
@@ -2028,7 +2060,7 @@ async function playItem(item, opts) {
   const noFfmpeg = !S.config.ffmpeg && (kind === "rtsp" || kind === "udp" || kind === "mpegts");
   let playUrl;
   if (kind === "hls") playUrl = "/proxy?url=" + enc(src);
-  else if (kind === "rtsp" || kind === "udp" || kind === "mpegts") playUrl = "/stream/play?src=" + enc(src) + "&proto=" + enc(proto);
+  else if (kind === "rtsp" || kind === "udp" || kind === "mpegts") playUrl = "/stream/play?src=" + enc(src) + "&proto=" + enc(proto) + (S.playerCtx.mode === "transcode" ? "&mode=transcode" : "");
   else playUrl = "/stream/play?src=" + enc(src);
   const useHls = (kind === "hls" || kind === "rtsp" || kind === "udp" || kind === "mpegts") && window.Hls && Hls.isSupported();
   // overlays
@@ -2081,12 +2113,28 @@ async function playItem(item, opts) {
   }
   try {
     if (useHls) {
-      S.hls = new Hls({ manifestLoadingTimeOut: 12000, manifestLoadingMaxRetry: 2, levelLoadingTimeOut: 12000, fragLoadingTimeOut: 20000 });
+      /* 2026-11-29 tuning for a remux that needs seconds to appear: long
+         manifest leash, one retry only (fail fast into the overlay), tight
+         live edge so channel zapping stays live, small buffers so MSE never
+         hoards a codec it must then reject. */
+      S.hls = new Hls({ manifestLoadingTimeOut: 38000, manifestLoadingMaxRetry: 1,
+                        levelLoadingTimeOut: 15000, fragLoadingTimeOut: 20000,
+                        liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 6,
+                        maxBufferLength: 12, backBufferLength: 6 });
       S.hls.loadSource(playUrl);
       S.hls.attachMedia(video);
       S.hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play().catch(() => {}); });
       S.hls.on(Hls.Events.ERROR, (e, d) => {
-        if (d.fatal) showPlayerError("hls: " + d.type + "/" + d.details);
+        if (!d.fatal) return;
+        /* one MSE recovery for transient glitches; mediaSourceRequiresReset
+           belongs to the transcode escalation in showPlayerError */
+        if (d.type === Hls.ErrorTypes.MEDIA_ERROR &&
+            d.details !== "mediaSourceRequiresReset" && !S._hlsRecov) {
+          S._hlsRecov = true;
+          try { S.hls.recoverMediaError(); } catch (e2) {}
+          return;
+        }
+        showPlayerError("hls: " + d.type + "/" + d.details);
       });
     } else {
       video.src = playUrl;
@@ -2138,7 +2186,7 @@ async function playItem(item, opts) {
       showPlayerError(t("no_data_watchdog",
         "پخش شروع نشد: در ۲۰ ثانیه هیچ داده‌ای از سرچشمه نرسید"), { stall: true });
     }
-  }, 20000);
+  }, (classify(src) === "udp" ? 42000 : 25000));
 }
 /* The installer's PowerShell download can die on old TLS stacks or an offline
    install day; the backend fetches the same static Windows build through
@@ -2150,6 +2198,33 @@ async function playItem(item, opts) {
    the browser's MSE), shows ffmpeg's own stderr tail, offers a retry, and
    hands the stream to VLC exactly like LivePlayerActivity.playWithVlc(). */
 async function showPlayerError(extra, opts) {
+  /* (M1) MSE death on a remuxable source: replay the SAME source once via
+     the libx264 transcode session before burning a source fallback or VLC -
+     the 11-28 field showed h264 streams whose TS (10-bit/interlaced/LATM)
+     kills MSE while a transcode would play. (M2) a udp source that delivered
+     nothing and has no alternative gets one automatic replay (slow IGMP
+     join / head-end transmit start). */
+  const ex = String(extra || "");
+  const kind0 = classify((S.playerCtx || {}).origSrc || "");
+  const remuxable = kind0 === "udp" || kind0 === "rtsp" || kind0 === "mpegts";
+  const isMse = /mediaError|bufferAppendError|fragParsingError|mediaSourceRequiresReset|IncompatibleCodecs|audio only|video element error/i.test(ex) &&
+                !/no-data|stalled|nothing for/i.test(ex);
+  if (isMse && remuxable && S.playerCtx.mode !== "transcode" &&
+      S.config && S.config.ffmpeg) {
+    S.playerCtx.mode = "transcode";
+    toast(t("esc_transcode",
+      "کدک با مرورگر ناسازگار است؛ یک بار با کدگذار نرم‌افزاری تلاش می‌شود…"));
+    playItem(S.playerCtx.item, { keepQueue: true, keepMode: true,
+                                 keepHandshake: true, keepRetry: true });
+    return;
+  }
+  if (kind0 === "udp" && /no-data|stalled|nothing for/i.test(ex) &&
+      !S.playerCtx.mcRetried && ((S.playerCtx.queue || []).length <= 1)) {
+    S.playerCtx.mcRetried = true;
+    playItem(S.playerCtx.item, { keepQueue: true, keepMode: true,
+                                 keepHandshake: true, keepRetry: true });
+    return;
+  }
   const q = (S.playerCtx && S.playerCtx.queue) || [];
   if (q.length > 1 && !S.playerCtx.autoTried) {
     S.playerCtx.autoTried = true;
@@ -2187,8 +2262,9 @@ async function showPlayerError(extra, opts) {
   else if (mine && mine.log && mine.log.length) lines.push("ffmpeg: " + mine.log[mine.log.length - 1].slice(-160));
   if (((S.playerCtx || {}).origSrc || "").indexOf("udp") === 0) {
     let mc = (S.config && S.config.multicast) || null;
+    let cf = null;
     try {
-      const cf = await (await fetch("/api/config")).json();
+      cf = await (await fetch("/api/config")).json();
       if (cf && cf.multicast) mc = cf.multicast;
     } catch (e) {}
     lines.push(mc && mc.bytes >= 0
@@ -2201,6 +2277,9 @@ async function showPlayerError(extra, opts) {
       lines.push("groups flowed: " +
         mc.groups.filter(g => g.bytes > 0).length + "/" + mc.groups.length +
         " (کانال‌های دیگر همان شبکه)");
+    if (cf && cf.mscore && cf.mscore.name)
+      lines.push("mscore handshake: ready=" + (cf.mscore.ready ? 1 : 0) +
+        " polls=" + (cf.mscore.polls || 0) + " (" + cf.mscore.name + ")");
   }
   try {
     const cn = await (await fetch("/api/connection")).json();

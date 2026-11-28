@@ -466,6 +466,42 @@ def api_get(endpoint, params=None, timeout=TIMEOUT):
     raise IOError("no response")
 
 
+def api_post_form(endpoint, fields, timeout=TIMEOUT):
+    """POST application/x-www-form-urlencoded with the SAME base-URL fallback
+    as api_get (/iptv2/ then /iptv2/manager/) and the same proxy bypass.
+    The APK's mscore transmit handshake (LivePlayerActivity.playTV ->
+    notifyServerStartTransmmitPrg -> GetLiveStart, then getProgramStatus ->
+    GetLiveStatus) is a FORM POST of name+mac; the old GET wrappers never
+    triggered anything on the head-end."""
+    body = urllib.parse.urlencode(fields or {}).encode("utf-8")
+    last = None
+    for base in (SETTINGS.address() + "/iptv2/",
+                 SETTINGS.address() + "/iptv2/manager/"):
+        req = urllib.request.Request(
+            base + endpoint, data=body,
+            headers={"User-Agent": "PARDIK-SMART-IPTV-Win/%s" % APP_VERSION_NAME,
+                     "Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with _NO_PROXY.open(req, timeout=timeout) as r:
+                data = r.read()
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code == 404:
+                continue
+            raise
+        except Exception as e:
+            last = e
+            continue
+        try:
+            return json.loads(data.decode("utf-8", "replace"))
+        except ValueError as e:
+            last = e
+            continue
+    if isinstance(last, Exception):
+        raise last
+    raise IOError("no response")
+
+
 def api_get_raw(path, timeout=TIMEOUT):
     url = SETTINGS.address() + path
     return http_get(url, timeout=timeout, binary=True)
@@ -522,13 +558,23 @@ class Api(object):
     def get_live_tv(self, package_id=-1):
         return api_get("GetLiveTV", {"packageId": package_id, "mac": self.mac()})
 
-    def get_live_status(self, package_id=None):
+    def get_live_status(self, name=None, package_id=None):
+        # 2026-11-29: the APK POSTs form name=&mac= here (RE report line 197);
+        # a GET with mac only was never the transmit-status call.
+        if name is not None:
+            return api_post_form("GetLiveStatus",
+                                 {"name": name, "mac": self.mac()})
         p = self._m()
         if package_id is not None:
             p["packageId"] = package_id
         return api_get("GetLiveStatus", p)
 
-    def get_live_start(self):
+    def get_live_start(self, name=None):
+        # notifyServerStartTransmmitPrg(name, playUrl): the head-end starts
+        # transmitting the channel's multicast; TransmitTvResulrBean{ready}.
+        if name is not None:
+            return api_post_form("GetLiveStart",
+                                 {"name": name, "mac": self.mac()})
         return api_get("GetLiveStart", self._m())
 
     def get_vod_types(self):
@@ -1562,6 +1608,7 @@ def diagnose():
         "vlc": bool(find_vlc()),
         "vlc_fetch": vlc_fetch_enabled(),
         "multicast": dict(MULTICAST),
+        "mscore": dict(MSCORE),
         "checks": [], "issues": [], "ok": True,
     }
 
@@ -1867,6 +1914,8 @@ def diagnose():
          "urls": {k: norm_media_url(c.get(k)) for k in ("url", "rtspUrl", "hlsUrl", "httpUrl") if c.get(k)}}
         for c in chans[:6]]
     out["multicast"] = dict(MULTICAST)
+    out["mscore"] = dict(MSCORE)
+    out["x264"] = ffmpeg_has_x264()
     try:
         tail = []
         lp = os.path.join(data_dir(), "backend.log")
@@ -2015,20 +2064,23 @@ def play_with_vlc(url, title=""):
     # 2026-11-28 field: --no-autoupdate made VLC 3.0 exit with "could not
     # start / invalid options or no plugins" - every fallback died with it.
     # The update nag stays; a working player beats a quiet one.
+    # 2026-11-29 review: --meta-title is cosmetic and --miface-addr is an
+    # OUTPUT-side option in VLC (the 11-27 capture proved input joins ignore
+    # it: VLC received on the right NIC while pinned to the blind one), and
+    # any option VLC 3.0 rejects opens a dialog and keeps the process alive,
+    # which makes failure undetectable. Keep the launch minimal; cwd next to
+    # vlc.exe so the plugin cache resolves even from odd working dirs.
     args = [vlc, "--play-and-exit", "--no-video-title-show"]
-    if title:
-        args += ["--meta-title=" + title]
-    lip = MULTICAST.get("iface") or NETWORK.get("ip") or ""
-    if url.startswith(("udp://", "rtp://")) and lip and not lip.startswith("169.254."):
-        args += ["--miface-addr", lip]
-        m = re.match(r"(udp|rtp)://([^@:/?]+):", url)
-        if m and not url.startswith(m.group(1) + "://@"):
-            host = m.group(2)
-            if host.split(".")[0].isdigit() and 224 <= int(host.split(".")[0]) <= 239:
-                url = url.replace("://" + host, "://@" + host, 1)
+    # keep the APK's sourceless-group form: udp://@group:port
+    m = re.match(r"(udp|rtp)://([^@:/?]+):", url)
+    if m and not url.startswith(m.group(1) + "://@"):
+        host = m.group(2)
+        if host.split(".")[0].isdigit() and 224 <= int(host.split(".")[0]) <= 239:
+            url = url.replace("://" + host, "://@" + host, 1)
     args.append(url)
     try:
-        subprocess.Popen(args, close_fds=True)
+        subprocess.Popen(args, close_fds=True,
+                         cwd=os.path.dirname(vlc) or None)
         return {"ok": True, "installed": True, "player": vlc}
     except Exception as e:
         return {"ok": False, "installed": True, "reason": str(e)}
@@ -2103,6 +2155,44 @@ def rtsp_timeout_opt():
             except Exception:
                 pass
     return RTSP_TIMEOUT_OPT
+
+
+_X264 = {"has": None}
+
+
+def ffmpeg_has_x264():
+    """Transcode escalation is only honest if the bundled ffmpeg actually
+    carries libx264 (imageio-ffmpeg builds usually do; ask once, cache)."""
+    if _X264["has"] is not None:
+        return _X264["has"]
+    has = False
+    ff = FFMPEG or None
+    if not ff:
+        try:
+            ff = find_ffmpeg()
+        except Exception:
+            ff = None
+    if ff:
+        try:
+            out = subprocess.run([ff, "-hide_banner", "-encoders"],
+                                 capture_output=True, timeout=15,
+                                 creationflags=getattr(subprocess,
+                                                       "CREATE_NO_WINDOW", 0))
+            has = b"libx264" in (out.stdout or b"")
+        except Exception:
+            has = False
+    _X264["has"] = has
+    return has
+
+
+# Codec banners MSE can never play from a copied TS. The live-TS banner
+# carries codec name + profile ("h264 (High 10)") but NO pix_fmt, so the
+# yuv* alternatives of the external draft were dead code and are dropped;
+# profile markers stay because they DO appear in the parentheses.
+BAD_VIDEO_RE = re.compile(
+    r"hevc|h265|mpeg2video|mpeg1video|vc1|wmv\d|msmpeg4|mpeg4|"
+    r"High 10|Hi422|4:2:2", re.I)
+STALL_SECS_MC = 25
 
 
 def find_ffmpeg():
@@ -2358,6 +2448,41 @@ MULTICAST = {"url": "", "bytes": -1, "at": 0.0, "error": "", "mode": "",
 # /api/fw_state names the serving root so "which copy am I even running?"
 # answers itself instead of eating another field evening.
 FW = {"asked": False, "proc": None}
+
+# mscore on-demand transmit handshake (PART 1, field round 2026-11-29):
+# one record of the latest handshake so diagnose and the player overlay can
+# show what the head-end answered, poll by poll.
+MSCORE = {"name": "", "start_ready": None, "polls": 0, "ready": None,
+          "raw": None, "at": 0.0}
+
+
+def mscore_call(which, name):
+    """which in ("start", "status"): ONE request, no blocking loop."""
+    rec = {"ready": False, "raw": None, "error": None}
+    try:
+        raw = (API.get_live_start(name) if which == "start"
+               else API.get_live_status(name))
+        rec["raw"] = raw
+        try:
+            rec["ready"] = int((raw or {}).get("ready") or 0) != 0
+        except Exception:
+            rec["ready"] = False
+    except Exception as e:
+        rec["error"] = str(e)
+    now = time.time()
+    if which == "start" or MSCORE.get("name") != name:
+        MSCORE.update(name=name, start_ready=None, polls=0, ready=None,
+                      raw=None, at=now)
+    if which == "start":
+        MSCORE["start_ready"] = rec["ready"]
+    else:
+        MSCORE["polls"] = int(MSCORE.get("polls") or 0) + 1
+    MSCORE["ready"] = rec["ready"]
+    MSCORE["raw"] = rec["raw"]
+    MSCORE["at"] = now
+    CONNECTION.note("mscore %s name=%r ready=%s raw=%s"
+                    % (which, name, rec["ready"], str(rec["raw"])[:120]))
+    return rec
 
 
 def fw_marker_path():
@@ -2747,10 +2872,16 @@ STALL_SECS = 12        # alive-but-no-media for this long = stalled source
 class StreamSession(object):
     """One ffmpeg -> HLS remux job."""
 
-    def __init__(self, key, source, protocol):
+    def __init__(self, key, source, protocol, mode="copy"):
         self.key = key
         self.source = source
         self.protocol = protocol
+        self.mode = mode if mode in ("copy", "transcode") else "copy"
+        self.escalated = False
+        self.is_mc = source.startswith(("udp://", "rtp://"))
+        # multicast joins (IGMP + head-end transmit start) are slower than
+        # any unicast hop: give them a longer stall leash
+        self.stall_secs = STALL_SECS_MC if self.is_mc else STALL_SECS
         self.dir = os.path.join(data_dir(), "hls", key)
         os.makedirs(self.dir, exist_ok=True)
         self.playlist = os.path.join(self.dir, "index.m3u8")
@@ -2797,19 +2928,36 @@ class StreamSession(object):
             args += ["-buffer_size", "2097152",
                      "-fifo_size", "1000000",
                      "-overrun_nonfatal", "1",
-                     "-timeout", "5000000"]
+                     "-timeout", "20000000"]
         # IRIB and satellite feeds carry MP2/AC3 audio and sometimes MPEG-2
         # video; Edge's MSE plays none of those from a copied TS. Video is
         # usually H.264 and stays copied (transcoding it would need a GPU
         # budget a hotel PC does not have); audio is always re-encoded to
         # AAC, which every MSE implementation decodes.
-        args += ["-i", udp_bind_url(self.source),
-                 "-c:v", "copy",
-                 "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+        args += ["-analyzeduration", "3000000", "-probesize", "4000000",
+                 "-fflags", "+genpts+discardcorrupt",
+                 "-i", udp_bind_url(self.source),
+                 "-map", "0:v:0?", "-map", "0:a:0?", "-sn", "-dn"]
+        if self.mode == "transcode" and ffmpeg_has_x264():
+            # MSE-safe video: Main profile, yuv420p, deinterlaced (IRIB 1080i),
+            # capped width for weak PCs, forced keyframes so hls.js can join
+            # mid-stream; without libx264 the session falls back to copy.
+            args += ["-c:v", "libx264", "-preset", "veryfast",
+                     "-tune", "zerolatency", "-profile:v", "main",
+                     "-pix_fmt", "yuv420p", "-crf", "23",
+                     "-vf", "yadif=0:-1:1,scale='min(1280,iw)':-2",
+                     "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
+                     "-force_key_frames", "expr:gte(t,n_forced*2)"]
+        else:
+            self.mode = "copy"
+            args += ["-c:v", "copy"]
+        args += ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                 "-af", "aresample=async=1:first_pts=0",
                  "-f", "hls",
                  "-hls_time", "2",
                  "-hls_list_size", "6",
-                 "-hls_flags", "delete_segments+append_list",
+                 "-hls_flags",
+                 "delete_segments+append_list+independent_segments",
                  "-hls_segment_filename", os.path.join(self.dir, "seg%05d.ts"),
                  self.playlist]
         try:
@@ -2842,6 +2990,7 @@ class StreamSession(object):
                     if m:
                         v = m.group(1).strip()
                         self.codec = " / ".join(x for x in (v, a) if x)
+                        self._maybe_escalate(txt)
                         continue
                 if not a:
                     m = re.search(r"Audio: ([^,\r\n]+)", txt)
@@ -2854,6 +3003,43 @@ class StreamSession(object):
                 self.log.append(txt)
         except Exception:
             pass
+
+    def _maybe_escalate(self, banner):
+        """The banner says the video codec can never ride MSE from a copied
+        TS (HEVC / MPEG-2 / 10-bit): restart THIS session in transcode mode
+        instead of leaving the browser to die on error 3."""
+        if self.mode != "copy" or self.escalated:
+            return
+        if not BAD_VIDEO_RE.search(banner or ""):
+            return
+        if not ffmpeg_has_x264():
+            CONNECTION.note("escalation skipped: no libx264 in ffmpeg")
+            return
+        self.escalated = True
+        self.mode = "transcode"
+        CONNECTION.note("stream %s: codec %r not MSE-safe - restarting in "
+                        "transcode mode" % (self.key, banner[:60]))
+        threading.Thread(target=self._restart_transcode, daemon=True,
+                         name="ff-escalate").start()
+
+    def _restart_transcode(self):
+        self.restarting = True
+        self.stop()
+        try:
+            for ent in os.listdir(self.dir):
+                if ent == "index.m3u8" or ent.endswith(".ts"):
+                    try:
+                        os.remove(os.path.join(self.dir, ent))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        time.sleep(0.5)
+        self.proc = None
+        self.restarting = False
+        self.error = None
+        self.started = time.time()
+        self.start()
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -2889,7 +3075,7 @@ class StreamSession(object):
                 self.restarting = True
                 threading.Thread(target=self._restart, daemon=True,
                                  name="ff-restart").start()
-        elif self.alive() and time.time() - self.started > STALL_SECS:
+        elif self.alive() and time.time() - self.started > self.stall_secs:
             # ALIVE but producing nothing: the source delivers 0 bytes and
             # ffmpeg parks on the read. Before this watchdog that state had
             # no name, no error and no picture - the exact field complaint
@@ -2897,7 +3083,7 @@ class StreamSession(object):
             # restarts (twice) and then reports honestly.
             newest = self.newest_media()
             idle_for = time.time() - (newest or self.started)
-            if idle_for > STALL_SECS and not self.restarting:
+            if idle_for > self.stall_secs and not self.restarting:
                 self.error = ("no-data: source delivered nothing for %d s "
                               "(stalled ffmpeg killed by watchdog)"
                               % int(idle_for))
@@ -2942,12 +3128,21 @@ class StreamEngine(object):
                     if s:
                         s.stop()
 
-    def key_for(self, source):
-        return hashlib.md5(source.encode("utf-8")).hexdigest()[:16]
+    def key_for(self, source, mode="copy"):
+        return hashlib.md5((source + ("|t" if mode == "transcode" else "")
+                            ).encode("utf-8")).hexdigest()[:16]
 
-    def ensure(self, source, protocol):
-        key = self.key_for(source)
+    def ensure(self, source, protocol, mode="copy"):
+        if mode == "transcode" and not ffmpeg_has_x264():
+            mode = "copy"
+        key = self.key_for(source, mode)
         with self.lock:
+            if mode == "transcode":
+                old = self.sessions.get(self.key_for(source, "copy"))
+                if old is not None:
+                    old.restarting = True
+                    old.stop()
+                    self.sessions.pop(self.key_for(source, "copy"), None)
             s = self.sessions.get(key)
             live = protocol in ("rtsp", "udp")
             if s is None or (live and not s.alive() and s.error is None
@@ -2955,19 +3150,22 @@ class StreamEngine(object):
                 if s is not None:
                     s.restarting = True
                     s.stop()
-                s = StreamSession(key, source, protocol)
+                s = StreamSession(key, source, protocol, mode)
                 self.sessions[key] = s
                 if not s.start():
                     return s
             s.last_use = time.time()
             return s
 
-    def playlist_for(self, source, protocol):
-        s = self.ensure(source, protocol)
+    def playlist_for(self, source, protocol, mode="copy"):
+        s = self.ensure(source, protocol, mode)
         # wait briefly for the first playlist - but a session that already
         # failed (ffmpeg missing / exited) must answer at ONCE, not spin the
-        # player for 15 more seconds before the overlay appears
-        for _ in range(60):
+        # player for 15 more seconds before the overlay appears. Multicast
+        # gets 30 s: IGMP join plus the head-end's transmit start (PART 1)
+        # both land inside that window on the field box.
+        waits = 120 if s.is_mc else 60
+        for _ in range(waits):
             if os.path.exists(s.playlist) or s.error:
                 break
             time.sleep(0.25)
@@ -2980,8 +3178,8 @@ class StreamEngine(object):
                 s.error = ("ffmpeg exited (%s) before any media: %s"
                            % (rc, " | ".join(list(s.log)[-3:]) or "no output"))
             else:
-                s.error = ("no-data: nothing arrived from the source in 15 s "
-                           "(ffmpeg still waiting on it)")
+                s.error = ("no-data: nothing arrived from the source in %d s "
+                           "(ffmpeg still waiting on it)" % (waits // 4))
         return s
 
     def maintain(self):
@@ -3003,6 +3201,7 @@ class StreamEngine(object):
                 "alive": s.alive(), "error": s.error,
                 "age": int(time.time() - s.started),
                 "codec": s.codec, "restarts": s.restarts,
+                "mode": s.mode, "escalated": s.escalated,
                 "log": list(s.log)[-6:],
             } for s in self.sessions.values()]
 
@@ -3423,6 +3622,9 @@ class Handler(BaseHTTPRequestHandler):
                     k: v for k, v in CONNECTION.state().items()
                     if k not in ("log", "sweep_log", "client",
                                  "server_settings")}, {})
+                # mscore transmit handshake state (2026-11-29): the player
+                # overlay reads this to show "mscore handshake: ready=… polls=…"
+                _sec("mscore", lambda: dict(MSCORE), {})
                 return self._json(cfg)
             if path == "/api/network":
                 global NETWORK
@@ -3534,6 +3736,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(ensure_vlc("player banner"))
         if u.path == "/api/update/apply":
             return self._json(update_apply())
+        if u.path == "/api/live/start":
+            name = str((data or {}).get("name") or "")
+            rec = mscore_call("start", name)
+            return self._json({"ready": rec["ready"], "raw": rec["raw"],
+                               "error": rec["error"]})
+        if u.path == "/api/live/status":
+            name = str((data or {}).get("name") or "")
+            rec = mscore_call("status", name)
+            return self._json({"ready": rec["ready"], "raw": rec["raw"],
+                               "error": rec["error"]})
         if u.path == "/api/register_firewall":
             return self._json(fw_spawn_uac())
         if u.path == "/api/player_report":
@@ -3717,7 +3929,10 @@ class Handler(BaseHTTPRequestHandler):
         if kind == "http" and not src.lower().endswith(".ts"):
             return self._proxy_http(src, self.headers.get("Range"))
         if kind in ("rtsp", "udp", "mpegts"):
-            s = STREAMS.playlist_for(src, proto)
+            mode = (q.get("mode", [""])[0] or "copy").lower()
+            s = STREAMS.playlist_for(src, proto,
+                                     "transcode" if mode == "transcode"
+                                     else "copy")
             if s.error:
                 return self._json({"error": s.error}, 500)
             return self._serve_local_hls(s)

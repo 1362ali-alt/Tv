@@ -355,7 +355,11 @@ def ensure_media():
             if f.startswith("ffmpeg-linux"):
                 ffmpeg = os.path.join(ff, f)
     if not ffmpeg:
-        ffmpeg = "ffmpeg"
+        import shutil as _sh
+        ffmpeg = _sh.which("ffmpeg")
+    if not ffmpeg:
+        print("[mock] no ffmpeg available; API endpoints still served, media skipped")
+        return
     mp4 = os.path.join(MEDIA, "test.mp4")
     ts = os.path.join(MEDIA, "test.ts")
     if not os.path.exists(mp4):
@@ -439,7 +443,27 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    # mscore transmit handshake fixture (2026-11-29): GetLiveStart /
+    # GetLiveStatus with name=&mac= (form POST or GET). MOCK-LATE needs
+    # three status polls before ready, MOCK-NEVER never becomes ready,
+    # every other named channel is ready at once. Legacy packageId-only
+    # calls fall through to the older list/status responses below.
+    _ms_status = {}
+
     def _route(self, p, q):
+        if p.endswith("/GetLiveStart") and q.get("name"):
+            name = q["name"][0]
+            ready = 0 if name in ("MOCK-LATE", "MOCK-NEVER") else 1
+            self._ms_status.setdefault(name, 0)
+            return self._j({"ready": ready})
+        if p.endswith("/GetLiveStatus") and q.get("name"):
+            name = q["name"][0]
+            if name == "MOCK-NEVER":
+                return self._j({"ready": 0})
+            if name == "MOCK-LATE":
+                self._ms_status[name] = self._ms_status.get(name, 0) + 1
+                return self._j({"ready": 1 if self._ms_status[name] > 3 else 0})
+            return self._j({"ready": 1})
         if p == "/mock/announce":
             # test hook: GET|POST /mock/announce?on=1&ip=127.0.0.1&port=8030&every=2
             if "on" in q:
