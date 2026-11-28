@@ -1,17 +1,10 @@
 {
  "portable": {
-  "name": "PARDIK-IPTV-PORTABLE-2.7.2.06-e951403.zip",
-  "sha256": "8c97fcd0ef3ca9047d9e16fbc9edd363b48a21df168e3517ce0103788aee2b24",
-  "size": 99687206,
-  "commit": "e951403",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-2.7.2.06-e951403.zip"
+  "name": "PARDIK-IPTV-PORTABLE-2.7.2.06-da055e1.zip",
+  "sha256": "03fb10d054a002bf8be8d6b37eba96c3a942528532eeb1b47fc1b51d0dd27be6",
+  "size": 99688529,
+  "commit": "da055e1",
+  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-2.7.2.06-da055e1.zip"
  },
- "commit": "214a319",
- "lite": {
-  "name": "PARDIK-IPTV-PORTABLE-LITE-2.7.2.06-214a319.zip",
-  "sha256": "4919e1709d48a33e862b999e476da9497d8907612328765ea719025d1fc3042e",
-  "size": 12459760,
-  "commit": "214a319",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-LITE-2.7.2.06-214a319.zip"
- }
+ "commit": "da055e1"
 }
