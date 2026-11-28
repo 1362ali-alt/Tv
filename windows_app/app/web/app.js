@@ -1992,13 +1992,22 @@ async function mscoreActivate(item) {
   if (!name) return true;
   let r = null;
   try { r = await apiPost("/api/live/start", { name: name }); } catch (e) {}
-  if (r && r.ready) return true;
+  /* Fail fast (field 2026-11-28): an HTTP/transport error means the head-end
+     does not speak this route at all (its web server answers a 4XX page even
+     to GET /iptv2/manager/GetLiveStart) - there is nothing to poll, and ten
+     2 s polls would tax EVERY channel change with ~22 s of dead waiting.
+     Only a clean ready:0 answer enters the poll loop; only ten clean
+     ready:0 polls end in the lenient toast-and-play. */
+  if (!r || r.error) return true;
+  if (r.ready) return true;
   const lt = $("#player-loading span");
   if (lt) lt.textContent = (nm(item) || name) + " …";
   for (let i = 0; i < 10; i++) {
     await sleepMs(2000);
-    try { r = await apiPost("/api/live/status", { name: name }); } catch (e) {}
-    if (r && r.ready) { await sleepMs(2000); return true; }
+    let s = null;
+    try { s = await apiPost("/api/live/status", { name: name }); } catch (e) {}
+    if (!s || s.error) return true;
+    if (s.ready) { await sleepMs(2000); return true; }
   }
   toast(t("mscore_not_ready",
     "هداند شروع پخش را تأیید نکرد؛ همان کانال همین‌طور امتحان می‌شود…"));
@@ -2279,7 +2288,8 @@ async function showPlayerError(extra, opts) {
         " (کانال‌های دیگر همان شبکه)");
     if (cf && cf.mscore && cf.mscore.name)
       lines.push("mscore handshake: ready=" + (cf.mscore.ready ? 1 : 0) +
-        " polls=" + (cf.mscore.polls || 0) + " (" + cf.mscore.name + ")");
+        " polls=" + (cf.mscore.polls || 0) + " (" + cf.mscore.name + ")" +
+        (cf.mscore.error ? " err=" + cf.mscore.error : ""));
   }
   try {
     const cn = await (await fetch("/api/connection")).json();

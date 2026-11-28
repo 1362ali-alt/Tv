@@ -453,11 +453,22 @@ class H(BaseHTTPRequestHandler):
     def _route(self, p, q):
         if p.endswith("/GetLiveStart") and q.get("name"):
             name = q["name"][0]
+            if name == "MOCK-ERR":
+                # head-end that does not know the route at all (field 11-28)
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
             ready = 0 if name in ("MOCK-LATE", "MOCK-NEVER") else 1
             self._ms_status.setdefault(name, 0)
             return self._j({"ready": ready})
         if p.endswith("/GetLiveStatus") and q.get("name"):
             name = q["name"][0]
+            if name == "MOCK-ERR":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
             if name == "MOCK-NEVER":
                 return self._j({"ready": 0})
             if name == "MOCK-LATE":

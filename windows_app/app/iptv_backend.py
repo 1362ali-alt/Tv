@@ -2453,7 +2453,7 @@ FW = {"asked": False, "proc": None}
 # one record of the latest handshake so diagnose and the player overlay can
 # show what the head-end answered, poll by poll.
 MSCORE = {"name": "", "start_ready": None, "polls": 0, "ready": None,
-          "raw": None, "at": 0.0}
+          "raw": None, "error": None, "at": 0.0}
 
 
 def mscore_call(which, name):
@@ -2472,16 +2472,20 @@ def mscore_call(which, name):
     now = time.time()
     if which == "start" or MSCORE.get("name") != name:
         MSCORE.update(name=name, start_ready=None, polls=0, ready=None,
-                      raw=None, at=now)
+                      raw=None, error=None, at=now)
     if which == "start":
         MSCORE["start_ready"] = rec["ready"]
     else:
         MSCORE["polls"] = int(MSCORE.get("polls") or 0) + 1
     MSCORE["ready"] = rec["ready"]
     MSCORE["raw"] = rec["raw"]
+    # field 2026-11-28: the head-end may not know the route at all (4XX page);
+    # the overlay and /api/diagnose must show that apart from a clean ready:0
+    MSCORE["error"] = rec["error"]
     MSCORE["at"] = now
-    CONNECTION.note("mscore %s name=%r ready=%s raw=%s"
-                    % (which, name, rec["ready"], str(rec["raw"])[:120]))
+    CONNECTION.note("mscore %s name=%r ready=%s raw=%s err=%s"
+                    % (which, name, rec["ready"], str(rec["raw"])[:120],
+                       rec["error"]))
     return rec
 
 
