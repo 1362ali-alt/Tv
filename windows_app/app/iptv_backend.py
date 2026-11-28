@@ -2012,8 +2012,10 @@ def play_with_vlc(url, title=""):
     vlc = find_vlc()
     if not vlc or not url:
         return {"ok": False, "installed": bool(vlc), "reason": "not_installed"}
-    args = [vlc, "--play-and-exit", "--no-video-title-show",
-            "--no-autoupdate"]
+    # 2026-11-28 field: --no-autoupdate made VLC 3.0 exit with "could not
+    # start / invalid options or no plugins" - every fallback died with it.
+    # The update nag stays; a working player beats a quiet one.
+    args = [vlc, "--play-and-exit", "--no-video-title-show"]
     if title:
         args += ["--meta-title=" + title]
     lip = MULTICAST.get("iface") or NETWORK.get("ip") or ""
@@ -3033,9 +3035,11 @@ def choose_play_source(item, settings_obj=None):
     if proto == "http" and http:
         return http, "http"
     if proto == "udp" and url.startswith("udp"):
-        # multicast is the last resort on Windows: the firewall and subnet
-        # borders swallow it silently, while the APK's own unicast rtsp feed
-        # routes exactly like the HTTP API does.
+        # 2026-11-28 field: the per-interface probe proved multicast flows
+        # (3/3 groups on iface 10.21.3.94) while rtsp 554 is filtered - when
+        # the probe has bytes, multicast is the FIRST resort, not the last.
+        if MULTICAST.get("bytes", 0) > 0 and find_ffmpeg():
+            return url, "udp"
         if rtsp and find_ffmpeg():
             return rtsp, "rtsp"
         if hls:

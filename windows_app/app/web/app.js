@@ -1889,9 +1889,12 @@ function pickSourceAll(item) {
   }
   const ff = !!(S.config && S.config.ffmpeg);
   const needsFf = (u) => { const k = classify(u); return k === "rtsp" || k === "udp" || k === "mpegts"; };
+  const mc = (S.config && S.config.multicast) || null;
+  const mcLive = !!(mc && mc.bytes > 0);
   let order;
   if (proto === "hls") order = [hls, rtsp, http, url];
   else if (proto === "http") order = [http, hls, rtsp, url];
+  else if (mcLive && url.indexOf("udp") === 0) order = [url, hls, http, rtsp];
   else order = [rtsp, hls, http, url];   // rtsp first: unicast beats multicast
   const protos = { };
   const out = [];
@@ -1922,6 +1925,10 @@ function pickSourceLegacy(item) {
   }
   const mc = (S.config && S.config.multicast) || null;
   const mcDead = mc && mc.bytes === 0 && (Date.now() / 1000 - (mc.at || 0)) < 600;
+  if (mc && mc.bytes > 0 && url.indexOf("udp") === 0) {
+    const ff0 = !!(S.config && S.config.ffmpeg);
+    if (ff0) return [url, "udp"];
+  }
   if (mcDead && url.indexOf("udp") === 0) {
     const ff = !!(S.config && S.config.ffmpeg);
     if (rtsp && ff) return [rtsp, "rtsp"];
@@ -1976,6 +1983,7 @@ function startPlayer(kind, item, list) {
 }
 async function playItem(item, opts) {
   S.playerCtx.item = item;
+  S._aoDone = false;
   const video = $("#video");
   stopVideo(false);
   $("#player-loading").style.display = "flex";
@@ -2103,7 +2111,17 @@ async function playItem(item, opts) {
       }
     }, 15000);
   };
-  video.ontimeupdate = () => { clearTimeout(S._playW); clearTimeout(S._stallW); };
+  video.ontimeupdate = () => {
+    clearTimeout(S._playW); clearTimeout(S._stallW);
+    /* BBC field case: audio plays, picture stays black - the video track is
+       undecodable while audio slips through. currentTime advancing with
+       videoWidth 0 is that signature; name it and hand the channel over. */
+    if (video.currentTime > 6 && video.videoWidth === 0 && !S._aoDone) {
+      S._aoDone = true;
+      showPlayerError("audio only: video track undecodable in browser",
+                      { decode: true });
+    }
+  };
   video.onerror = () => {
     /* MEDIA_ERR_DECODE/SRC_NOT_SUPPORTED on the main element is exactly the
        APK's "Decoding video failed!" - name the codec and recover. */
@@ -2259,8 +2277,13 @@ async function showPlayerError(extra, opts) {
      once - if VLC cannot play it either, the network is the problem and the
      diagnosis lines above say so. */
   const stall = !!(opts && opts.stall);
-  if ((hevc || decodeFail || stall) && S.config.vlc_installed && !S.vlcTried) {
-    S.vlcTried = true;
+  /* 2026-11-28 field: one handoff per SESSION left every later channel
+     stranded on a dead in-app path (and the session's single handoff had
+     died on the VLC flag bug). Hand off once per CHANNEL instead. */
+  const chKey = String(((S.playerCtx || {}).item || {}).id ?? "");
+  S._vlcHanded = S._vlcHanded || {};
+  if ((hevc || decodeFail || stall) && S.config.vlc_installed && !S._vlcHanded[chKey]) {
+    S._vlcHanded[chKey] = true;
     handToVlc();
   }
   try {
