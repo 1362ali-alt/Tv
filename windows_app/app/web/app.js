@@ -2250,7 +2250,11 @@ async function showPlayerError(extra, opts) {
      codec), so the group is alive and a VLC hand-off will play: prefer it
      for udp when VLC is installed; keep the transcode replay for rtsp/
      mpegts and for machines without VLC. */
-  if (isMse && kind0 === "udp" && S.vlc && S.playerCtx.mode !== "transcode") {
+  if (isMse && kind0 === "udp" && S.config && S.config.vlc_installed &&
+      S.playerCtx.mode !== "transcode") {
+    /* gate on vlc_INSTALLED, not on the use_vlc_paly_live_prg setting: this
+       is a recovery path (MSE already died), like the per-channel hand-off
+       below - the setting only governs the up-front hand-off in playItem. */
     let handed = false;
     try {
       const r = await apiPost("/api/external_player",
