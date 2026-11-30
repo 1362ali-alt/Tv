@@ -21,5 +21,13 @@
   "commit": "214a319",
   "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-LITE-2.7.2.06-214a319.zip",
   "note": "superseded by portable 2f13813; kept for reference"
+ },
+ "apk_source": {
+  "name": "PARDIK-APK-SOURCE-DERIVED-24cb5af.zip",
+  "sha256": "7706b5b6bdb6fd4e5cb47ce3b4a03d072b8f39adc739262819daad671587e992",
+  "size": 12600319,
+  "commit": "24cb5af",
+  "note": "APK-derived as-generated sources + full rebuild kit; APK bytes not included",
+  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-SOURCE-DERIVED-24cb5af.zip"
  }
 }
