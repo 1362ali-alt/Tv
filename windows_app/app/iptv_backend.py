@@ -2193,6 +2193,13 @@ BAD_VIDEO_RE = re.compile(
     r"hevc|h265|mpeg2video|mpeg1video|vc1|wmv\d|msmpeg4|mpeg4|"
     r"High 10|Hi422|4:2:2", re.I)
 STALL_SECS_MC = 25
+# Field 2026-11-30: on this head-end a multicast group starts flowing only
+# ~45-60 s AFTER the first IGMP join (switch/head-end group activation). The
+# 25 s watchdog killed and re-joined ffmpeg twice - reaching the error page
+# exactly when the group went warm, which is why VLC and "retry" then played
+# at once. The FIRST join therefore gets a long grace; a session that already
+# delivered media keeps the short mid-stream leash.
+MC_FIRST_GRACE = 75
 
 
 def find_ffmpeg():
@@ -2425,20 +2432,22 @@ def udp_bind_url(url):
     interface, so hand it the wired LAN address we already know."""
     if not url or not url.startswith(("udp://", "rtp://")):
         return url
-    lip = MULTICAST.get("iface") or NETWORK.get("ip") or ""
-    if not lip or lip.startswith("169.254."):
-        # the NIC may have gotten its address only after boot probed it
-        try:
-            lip = detect_local_ip() or ""
-        except Exception:
-            lip = ""
+    lip = MULTICAST.get("iface") or ""
     if not lip or lip.startswith("169.254.") or "localaddr=" in url:
+        # field 2026-11-30: until the probe has PROVEN a flowing interface,
+        # join UNPINNED - exactly what VLC does, and VLC played the group our
+        # ffmpeg starved on while pinned to NETWORK ip (the blind wired
+        # adapter of the two-NIC field box). Pin only what the probe proved.
         return url
     return url + ("&" if "?" in url else "?") + "localaddr=" + lip
 
 
 MULTICAST = {"url": "", "bytes": -1, "at": 0.0, "error": "", "mode": "",
            "groups": [], "iface": "", "tried": []}
+# udp group urls seen in channel lists / play sessions; the per-session probe
+# joins two of them as neighbours so "THIS group is dead" can be told apart
+# from "the whole network is blind" (field 2026-11-30, GEM SPORT 2 HD).
+MC_SEEN = []
 
 # Field capture 23:08: the launcher's one-shot UAC never fired because port
 # 8787 was already held by the self-updated INSTALLED copy serving from its
@@ -2459,16 +2468,25 @@ MSCORE = {"name": "", "start_ready": None, "polls": 0, "ready": None,
 def mscore_call(which, name):
     """which in ("start", "status"): ONE request, no blocking loop."""
     rec = {"ready": False, "raw": None, "error": None}
-    try:
-        raw = (API.get_live_start(name) if which == "start"
-               else API.get_live_status(name))
-        rec["raw"] = raw
+    if MSCORE.get("no_route"):
+        # field 2026-11-30: every channel of the field night got HTTP 404 on
+        # GetLiveStart - this head-end has no such route at all. One proof is
+        # enough: later zaps skip the useless request entirely (the overlay
+        # still shows the cached verdict).
+        rec["error"] = "route-missing (head-end 404, cached)"
+    else:
         try:
-            rec["ready"] = int((raw or {}).get("ready") or 0) != 0
-        except Exception:
-            rec["ready"] = False
-    except Exception as e:
-        rec["error"] = str(e)
+            raw = (API.get_live_start(name) if which == "start"
+                   else API.get_live_status(name))
+            rec["raw"] = raw
+            try:
+                rec["ready"] = int((raw or {}).get("ready") or 0) != 0
+            except Exception:
+                rec["ready"] = False
+        except Exception as e:
+            rec["error"] = str(e)
+            if " 404" in str(e) or " 405" in str(e):
+                MSCORE["no_route"] = True
     now = time.time()
     if which == "start" or MSCORE.get("name") != name:
         MSCORE.update(name=name, start_ready=None, polls=0, ready=None,
@@ -2604,6 +2622,10 @@ def schedule_multicast_probe(chans, force=False):
             break
     if not urls:
         return
+    for u in urls:
+        if u not in MC_SEEN:
+            MC_SEEN.append(u)
+    del MC_SEEN[:-12]
     url = urls[0]
     now = time.time()
     if not force and MULTICAST["url"] == url and now - MULTICAST["at"] < 120:
@@ -2895,6 +2917,7 @@ class StreamSession(object):
         self.error = None
         self.restarting = False
         self.restarts = 0
+        self.first_media = None     # set once the playlist first appears
         self.codec = ""                    # probed: "hevc (main10)" / "h264 ..."
         self.log = collections.deque(maxlen=40)   # ffmpeg stderr tail
 
@@ -2914,7 +2937,9 @@ class StreamSession(object):
             # exactly in the photo the resident sent (external review): the
             # probe only ran at channel-list load. Probe THIS group now, in
             # parallel with ffmpeg, so the error screen carries a real count.
-            schedule_multicast_probe([{"url": self.source}], force=True)
+            neigh = [{"url": u} for u in MC_SEEN if u != self.source][:2]
+            schedule_multicast_probe([{"url": self.source}] + neigh,
+                                     force=True)
         args = [ff, "-hide_banner", "-loglevel", "info", "-nostats", "-y"]
         if self.protocol == "rtsp":
             # TCP-interleaved plus a 10 s socket timeout: an RTSP server that
@@ -2929,7 +2954,7 @@ class StreamSession(object):
             # totally silent group into an ffmpeg EXIT after 5 s instead of
             # an eternal block: the session dies, the watchdog names it and
             # the player overlay finally says "no data" instead of spinning.
-            args += ["-buffer_size", "2097152",
+            args += ["-buffer_size", "8388608",   # HD feeds burst; 2 MB dropped
                      "-fifo_size", "1000000",
                      "-overrun_nonfatal", "1",
                      "-timeout", "20000000"]
@@ -3079,21 +3104,56 @@ class StreamSession(object):
                 self.restarting = True
                 threading.Thread(target=self._restart, daemon=True,
                                  name="ff-restart").start()
-        elif self.alive() and time.time() - self.started > self.stall_secs:
-            # ALIVE but producing nothing: the source delivers 0 bytes and
-            # ffmpeg parks on the read. Before this watchdog that state had
-            # no name, no error and no picture - the exact field complaint
-            # "no image and no error message". Kill it so the dead-path above
-            # restarts (twice) and then reports honestly.
-            newest = self.newest_media()
-            idle_for = time.time() - (newest or self.started)
-            if idle_for > self.stall_secs and not self.restarting:
-                self.error = ("no-data: source delivered nothing for %d s "
-                              "(stalled ffmpeg killed by watchdog)"
-                              % int(idle_for))
-                CONNECTION.note("stream watchdog: %s stalled %ds - killing"
-                                % (self.key, int(idle_for)))
-                self.stop()
+        elif self.alive():
+            # field 2026-11-30: a cold multicast group on this head-end can
+            # take ~45-60 s after the FIRST join before it flows; the 25 s
+            # leash killed and re-joined ffmpeg twice and landed the error
+            # page exactly when the group went warm (which is why "retry"
+            # and VLC then played at once). The first join gets a long
+            # grace; a session that already delivered media keeps the short
+            # mid-stream leash.
+            if self.first_media is None and os.path.exists(self.playlist):
+                self.first_media = time.time()
+            grace = (MC_FIRST_GRACE
+                     if (self.is_mc and self.first_media is None)
+                     else self.stall_secs)
+            # dead-group early fail: the parallel probe joins THIS group plus
+            # neighbours; 0 B here while neighbours flow means the head-end
+            # simply is not transmitting it - say so in ~10 s instead of
+            # making the viewer wait out the whole grace (GEM SPORT 2 HD).
+            if (self.is_mc and self.first_media is None
+                    and time.time() - self.started > 10
+                    and not self.restarting):
+                groups = MULTICAST.get("groups") or []
+                mine = next((x for x in groups
+                             if x.get("url") == self.source), None)
+                flowed = [x for x in groups
+                          if x.get("url") != self.source
+                          and (x.get("bytes") or 0) > 0]
+                if mine is not None and not (mine.get("bytes") or 0) \
+                        and flowed:
+                    self.error = ("no-data: multicast group dead (probe 0 B "
+                                  "while %d neighbour group(s) flowed)"
+                                  % len(flowed))
+                    CONNECTION.note("stream watchdog: %s group dead per probe"
+                                    % self.key)
+                    self.stop()
+                    return
+            if time.time() - self.started > grace:
+                # ALIVE but producing nothing: the source delivers 0 bytes and
+                # ffmpeg parks on the read. Before this watchdog that state had
+                # no name, no error and no picture - the exact field complaint
+                # "no image and no error message". Kill it so the dead-path
+                # above restarts (twice) and then reports honestly.
+                newest = self.newest_media()
+                idle_for = time.time() - (newest or self.started)
+                if idle_for > grace and not self.restarting:
+                    self.error = ("no-data: source delivered nothing for %d s "
+                                  "(stalled ffmpeg killed by watchdog)"
+                                  % int(idle_for))
+                    CONNECTION.note("stream watchdog: %s stalled %ds - killing"
+                                    % (self.key, int(idle_for)))
+                    self.stop()
 
     def _restart(self):
         time.sleep(1.0)
@@ -3166,9 +3226,11 @@ class StreamEngine(object):
         # wait briefly for the first playlist - but a session that already
         # failed (ffmpeg missing / exited) must answer at ONCE, not spin the
         # player for 15 more seconds before the overlay appears. Multicast
-        # gets 30 s: IGMP join plus the head-end's transmit start (PART 1)
-        # both land inside that window on the field box.
-        waits = 120 if s.is_mc else 60
+        # gets 80 s: a COLD group on the field head-end starts flowing ~45-60 s
+        # after the first join (2026-11-30 captures), and the honest loader is
+        # cheaper than an error page that lands exactly when the group warms.
+        # A dead group answers in ~10 s anyway via the probe early-fail.
+        waits = 320 if s.is_mc else 60
         for _ in range(waits):
             if os.path.exists(s.playlist) or s.error:
                 break

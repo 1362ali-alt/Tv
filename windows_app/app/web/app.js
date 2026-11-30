@@ -242,7 +242,10 @@ function startLoadAnim() {
   clearInterval(S.loadAnim);
   S.loadAnim = setInterval(() => { i = (i % 8) + 1; img.src = "/assets/img/drawable__loading" + i + ".png"; }, 110);
 }
-function stopLoadAnim() { clearInterval(S.loadAnim); S.loadAnim = null; }
+function stopLoadAnim() {
+  clearInterval(S.loadAnim); S.loadAnim = null;
+  clearTimeout(S._mcHint); S._mcHint = null;
+}
 
 /* ----------------------------- screens / nav ----------------------------- */
 function show(id, push) {
@@ -2039,6 +2042,17 @@ async function playItem(item, opts) {
   const [src, proto] = S.playerCtx.queue[0] || ["", ""];
   S.playerCtx.origSrc = src;
   S.playerCtx.proto = proto;
+  /* field 2026-11-30: a cold multicast group warms ~45-60 s after the first
+     join; say so on the loader instead of letting the spinner spin mute. */
+  clearTimeout(S._mcHint);
+  if (proto === "udp") {
+    S._mcHint = setTimeout(function () {
+      const lt = $("#player-loading span");
+      if (lt && $("#player-loading").style.display !== "none")
+        lt.textContent = (nm(item) || "") +
+          " — پیوند مولتی‌کست؛ نخستین پخش تا ~۱ دقیقه طول می‌کشد…";
+    }, 12000);
+  }
   /* BaseApplication.curPlayingLiveProgramName -> UpdateClient?name=... */
   reportPlaying(S.playerCtx.kind === "live" ? (nm(item) || item.name || "") : "");
   /* v2.7.2.06: use_vlc_paly_live_prg hands live playback to the external
@@ -2126,7 +2140,13 @@ async function playItem(item, opts) {
          manifest leash, one retry only (fail fast into the overlay), tight
          live edge so channel zapping stays live, small buffers so MSE never
          hoards a codec it must then reject. */
-      S.hls = new Hls({ manifestLoadingTimeOut: 38000, manifestLoadingMaxRetry: 1,
+      /* field 2026-11-30: a COLD multicast group warms ~45-60 s after the
+         first join; a 38 s manifest timeout aborted hls.js exactly in the
+         middle of that warm-up (overlay: networkError/manifestLoadError).
+         udp sources get the long leash - the backend answers earlier anyway
+         (dead group ~10 s via probe, warm group a few s). */
+      S.hls = new Hls({ manifestLoadingTimeOut: (proto === "udp" ? 85000 : 38000),
+                        manifestLoadingMaxRetry: 1,
                         levelLoadingTimeOut: 15000, fragLoadingTimeOut: 20000,
                         liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 6,
                         maxBufferLength: 12, backBufferLength: 6 });
@@ -2189,13 +2209,19 @@ async function playItem(item, opts) {
      pass without a single frame the overlay MUST appear with the diagnosis
      (session error, codec, multicast probe) - a silently black screen is
      no longer a possible outcome of pressing play. */
+  const udpSrc = classify(src) === "udp";
   clearTimeout(S._playW);
   S._playW = setTimeout(() => {
     if (video.currentTime < 0.2 && $("#player-error").hidden) {
-      showPlayerError(t("no_data_watchdog",
-        "پخش شروع نشد: در ۲۰ ثانیه هیچ داده‌ای از سرچشمه نرسید"), { stall: true });
+      showPlayerError(udpSrc
+        ? t("no_data_watchdog_mc",
+            "پخش شروع نشد: در ۸۰ ثانیه هیچ داده‌ای از گروه مولتی‌کست نرسید " +
+            "(گروه روی هداند غیرفعال است یا مسیر شبکه آن را حذف می‌کند)")
+        : t("no_data_watchdog",
+            "پخش شروع نشد: در ۲۰ ثانیه هیچ داده‌ای از سرچشمه نرسید"),
+        { stall: true });
     }
-  }, (classify(src) === "udp" ? 42000 : 25000));
+  }, (udpSrc ? 88000 : 25000));
 }
 /* The installer's PowerShell download can die on old TLS stacks or an offline
    install day; the backend fetches the same static Windows build through
