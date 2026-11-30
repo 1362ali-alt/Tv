@@ -2244,6 +2244,26 @@ async function showPlayerError(extra, opts) {
   const remuxable = kind0 === "udp" || kind0 === "rtsp" || kind0 === "mpegts";
   const isMse = /mediaError|bufferAppendError|fragParsingError|mediaSourceRequiresReset|IncompatibleCodecs|audio only|video element error/i.test(ex) &&
                 !/no-data|stalled|nothing for/i.test(ex);
+  /* field 2026-11-30: software-transcoding a 1080i HD feed chunked on the
+     hotel PC (GEM SPORT HD capture) while VLC decoded the SAME multicast
+     natively and smoothly. isMse means bytes DID arrive (MSE choked on the
+     codec), so the group is alive and a VLC hand-off will play: prefer it
+     for udp when VLC is installed; keep the transcode replay for rtsp/
+     mpegts and for machines without VLC. */
+  if (isMse && kind0 === "udp" && S.vlc && S.playerCtx.mode !== "transcode") {
+    let handed = false;
+    try {
+      const r = await apiPost("/api/external_player",
+        { url: S.playerCtx.origSrc, title: (nm(S.playerCtx.item) || "") });
+      handed = !!(r && r.ok);
+    } catch (e) { handed = false; }
+    if (handed) {
+      $("#player-loading").style.display = "none"; stopLoadAnim();
+      toast(t("external_player_on",
+        "پخش به پخش‌کنندهٔ خارجی سپرده شد") + " (VLC)");
+      return;
+    }
+  }
   if (isMse && remuxable && S.playerCtx.mode !== "transcode" &&
       S.config && S.config.ffmpeg) {
     S.playerCtx.mode = "transcode";
