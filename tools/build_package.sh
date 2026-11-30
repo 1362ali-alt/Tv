@@ -32,6 +32,7 @@ if [ "$MODE" = "source" ]; then
        windows_app/README-FA.md windows_app/README-EN.md \
        windows_app/README-PORTABLE-FA.md "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
     cp analysis/REVERSE_ENGINEERING_REPORT.md "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
+    cp analysis/HANDOFF_REPORT.md "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
     cp tools/build_package.sh tools/fetch_portable_deps.sh "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
     find "$STAGE" -name "__pycache__" -type d -exec rm -rf {} +
     cd "$STAGE"
