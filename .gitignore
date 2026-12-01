@@ -29,3 +29,5 @@ analysis/out/v1_classes_by_pkg.json
 analysis/out/v2_classes_by_pkg.json
 analysis/res_named/
 analysis/ui/
+analysis/apk_full/
+*.log
