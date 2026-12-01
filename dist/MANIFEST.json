@@ -45,17 +45,20 @@
     "note": "v2.7.2.06: all 23325 decompiled classes (0 fail), 778 decoded XML, resources.arsc dump, manifest+provenance",
     "drive_id": "1p_p_OHuzenfEA-QfVDOzMpGCXQYk_Jo5",
     "drive_url": "https://drive.google.com/file/d/1p_p_OHuzenfEA-QfVDOzMpGCXQYk_Jo5/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md"
+    "readme": "analysis/APK_FULL_SOURCE_README.md",
+    "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-FULL-SOURCE-2.7.2.06-42d945b-1-code.zip",
+    "in_git": true
    },
    "v2_raw": {
     "name": "PARDIK-APK-FULL-SOURCE-2.7.2.06-42d945b-2-raw.zip",
     "sha256": "f4abb97509378de12cdbb8aafe64a9dc8561c7628346c29f6bbb46fced555dab",
     "size": 54366096,
     "entries": 1908,
-    "note": "v2.7.2.06: raw APK contents byte-for-byte (dex, arsc, manifest, res, assets, lib, META-INF)",
+    "note": "v2.7.2.06: raw APK contents byte-for-byte (dex, arsc, manifest, res, assets, lib, META-INF) (Drive only: byte-identical to the owner's original APK)",
     "drive_id": "1yF0TXFDcQO6oh2G0QV28jDRUForIw_hL",
     "drive_url": "https://drive.google.com/file/d/1yF0TXFDcQO6oh2G0QV28jDRUForIw_hL/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md"
+    "readme": "analysis/APK_FULL_SOURCE_README.md",
+    "in_git": false
    },
    "v1_code": {
     "name": "PARDIK-APK-FULL-SOURCE-2.7.1.71-42d945b-1-code.zip",
@@ -65,17 +68,20 @@
     "note": "v2.7.1.71: all 18579 decompiled classes (0 fail), 720 decoded XML, resources.arsc dump, manifest+provenance",
     "drive_id": "1desrbwTRuR33dk2Pm1V6oGiOGHbIyly2",
     "drive_url": "https://drive.google.com/file/d/1desrbwTRuR33dk2Pm1V6oGiOGHbIyly2/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md"
+    "readme": "analysis/APK_FULL_SOURCE_README.md",
+    "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-FULL-SOURCE-2.7.1.71-42d945b-1-code.zip",
+    "in_git": true
    },
    "v1_raw": {
     "name": "PARDIK-APK-FULL-SOURCE-2.7.1.71-42d945b-2-raw.zip",
     "sha256": "4843a6ce31a2d512b9798b89b77e4aea8703606a7ac8ccee1bf01939a6ed73e8",
     "size": 49997976,
     "entries": 1573,
-    "note": "v2.7.1.71: raw APK contents byte-for-byte (dex, arsc, manifest, res, assets, lib, META-INF)",
+    "note": "v2.7.1.71: raw APK contents byte-for-byte (dex, arsc, manifest, res, assets, lib, META-INF) (Drive only: byte-identical to the owner's original APK)",
     "drive_id": "1CyYlEsreov9FSTTjrwQlZlmiGvldSLEh",
     "drive_url": "https://drive.google.com/file/d/1CyYlEsreov9FSTTjrwQlZlmiGvldSLEh/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md"
+    "readme": "analysis/APK_FULL_SOURCE_README.md",
+    "in_git": false
    },
    "diff": {
     "name": "PARDIK-APK-DIFF-2.7.1.71-vs-2.7.2.06-42d945b.zip",
@@ -85,8 +91,11 @@
     "note": "v1 vs v2: classes added 5155 / removed 409 / changed 5115 (app changed 591), app_diff.patch 46159 lines, res+string diffs, extraction scripts, both reports",
     "drive_id": "1xMn79GizqEvc1TcIAA-_W5312FqfiIpe",
     "drive_url": "https://drive.google.com/file/d/1xMn79GizqEvc1TcIAA-_W5312FqfiIpe/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md"
+    "readme": "analysis/APK_FULL_SOURCE_README.md",
+    "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-DIFF-2.7.1.71-vs-2.7.2.06-42d945b.zip",
+    "in_git": true
    }
-  }
+  },
+  "storage": "code + diff bundles are committed to dist/ and also on Drive; raw bundles are Drive-only"
  }
 }
