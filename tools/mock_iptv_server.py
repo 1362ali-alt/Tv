@@ -3,6 +3,7 @@
 Used ONLY for local testing of the Windows client. Not shipped behaviour."""
 import os
 import json, os, time, re, socket, subprocess, threading
+import base64, hashlib, struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.parse
 
@@ -12,6 +13,46 @@ os.makedirs(MEDIA, exist_ok=True)
 PORT = 8030
 
 NOW = lambda: int(time.time() * 1000)
+
+# ---------------------------------------------------------------------------
+# Round 39 (G7-G11): the real head-end also speaks two WebSockets -
+#   WebSocketService        ws://{ser}/dx-admin/websocket/{mac}
+#   VolumeWebSocketService  ws://{ser}/iptv2/websocket/{roomNumber}
+# so the mock has to answer the Upgrade on the same port, otherwise the
+# client's control channel can never be exercised end to end. Connections are
+# registered here and /mock/ws pushes a frame into them.
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_LOCK = threading.RLock()
+WS_CLIENTS = {"prg": [], "vol": []}
+WS_LOG = []
+
+
+def _ws_frame(text):
+    """Server -> client frames are unmasked (RFC6455 5.1)."""
+    data = text.encode("utf-8")
+    n = len(data)
+    if n < 126:
+        hdr = struct.pack(">BB", 0x81, n)
+    elif n < 65536:
+        hdr = struct.pack(">BBH", 0x81, 126, n)
+    else:
+        hdr = struct.pack(">BBQ", 0x81, 127, n)
+    return hdr + data
+
+
+def ws_push(kind, obj):
+    """Send one JSON control message to every live socket of that kind."""
+    text = json.dumps(obj, ensure_ascii=False)
+    sent = 0
+    with WS_LOCK:
+        for sock in list(WS_CLIENTS.get(kind, [])):
+            try:
+                sock.sendall(_ws_frame(text))
+                sent += 1
+            except Exception:
+                pass
+        WS_LOG.append({"kind": kind, "sent": sent, "payload": obj})
+    return sent
 
 # ---------------------------------------------------------------------------
 # BaseApplication$3: the real head-end broadcasts a JSON ServerIpAddrBean
@@ -508,7 +549,32 @@ class H(BaseHTTPRequestHandler):
             return self._j(dict(ANNOUNCE))
         if p == "/mock/state":
             return self._j({"announce": dict(ANNOUNCE), "port": PORT, "now": NOW(),
-                            "mode": MOCK_MODE, "homepage": [t["type"] for t in homepage()]})
+                            "mode": MOCK_MODE, "homepage": [t["type"] for t in homepage()],
+                            "ws": {k: len(v) for k, v in WS_CLIENTS.items()},
+                            "ws_log_len": len(WS_LOG)})
+        if p == "/mock/ws":
+            # round 39 (G7-G11): inject a head-end control message.
+            #   /mock/ws?kind=prg&type=1&value=9          -> force channel 9
+            #   /mock/ws?kind=prg&type=3&control_type=4&value=55  -> set volume
+            #   /mock/ws?kind=vol&mute=1                  -> mute the room
+            #   /mock/ws?log=1                            -> dump what we received
+            if q.get("log", ["0"])[0] == "1":
+                with WS_LOCK:
+                    return self._j({"clients": {k: len(v) for k, v in WS_CLIENTS.items()},
+                                    "log": list(WS_LOG)[-40:]})
+            kind = q.get("kind", ["prg"])[0]
+            if kind not in ("prg", "vol"):
+                return self._j({"ok": False, "error": "kind must be prg or vol"})
+            if kind == "vol":
+                obj = {"mute": q.get("mute", ["1"])[0] in ("1", "true", "on"),
+                       "roomNumber": q.get("room", ["1001"])[0],
+                       "type": int(q.get("vtype", ["3"])[0])}
+            else:
+                obj = {"control_type": int(q.get("control_type", ["1"])[0]),
+                       "type": str(q.get("type", ["1"])[0]),
+                       "value": q.get("value", ["1"])[0]}
+            return self._j({"ok": True, "kind": kind, "sent": ws_push(kind, obj),
+                            "payload": obj})
         if p == "/iptv2/manager/GetAlbum":
             # round 39: MusicActivity.java:89 -> IptvSP.getUrl("GetAlbum")?typeId=
             return self._j([{"id": 1, "name": "آلبوم نمونه", "typeId": q.get("typeId", ["1"])[0],
@@ -802,8 +868,74 @@ class H(BaseHTTPRequestHandler):
                 return self._file(png, "image/png")
         self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
 
+    def _ws_upgrade(self, u):
+        """Answer the RFC6455 handshake, register the socket, then sit in a read
+        loop so the client's acks are consumed (and recorded) instead of being
+        left to wedge the connection."""
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        acc = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        kind = "vol" if u.path.startswith("/iptv2/websocket/") else "prg"
+        resp = ("HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: %s\r\n\r\n" % acc)
+        try:
+            self.wfile.write(resp.encode())
+            self.wfile.flush()
+        except Exception:
+            return
+        sock = self.connection
+        with WS_LOCK:
+            WS_CLIENTS[kind].append(sock)
+            WS_LOG.append({"kind": kind, "event": "open", "path": u.path,
+                           "headers": {k.lower(): v for k, v in self.headers.items()
+                                       if k.lower() in ("hotel_id", "room_number")}})
+        try:
+            sock.settimeout(None)
+            while True:
+                h = self._ws_recv_exact(sock, 2)
+                if not h:
+                    break
+                op = h[0] & 0x0F
+                ln = h[1] & 0x7F
+                masked = bool(h[1] & 0x80)
+                if ln == 126:
+                    ln = struct.unpack(">H", self._ws_recv_exact(sock, 2))[0]
+                elif ln == 127:
+                    ln = struct.unpack(">Q", self._ws_recv_exact(sock, 8))[0]
+                mask = self._ws_recv_exact(sock, 4) if masked else b"\0\0\0\0"
+                body = self._ws_recv_exact(sock, ln) if ln else b""
+                if masked and body:
+                    body = bytes(b ^ mask[i % 4] for i, b in enumerate(body))
+                if op == 0x8:
+                    break
+                with WS_LOCK:
+                    WS_LOG.append({"kind": kind, "event": "recv", "op": op,
+                                   "body": body.decode("utf-8", "replace")})
+        except Exception:
+            pass
+        finally:
+            with WS_LOCK:
+                if sock in WS_CLIENTS[kind]:
+                    WS_CLIENTS[kind].remove(sock)
+                WS_LOG.append({"kind": kind, "event": "close"})
+
+    @staticmethod
+    def _ws_recv_exact(sock, n):
+        buf = b""
+        while len(buf) < n:
+            try:
+                c = sock.recv(n - len(buf))
+            except Exception:
+                return b""
+            if not c:
+                return b""
+            buf += c
+        return buf
+
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
+        if (self.headers.get("Upgrade") or "").lower() == "websocket":
+            return self._ws_upgrade(u)
         return self._route(u.path, urllib.parse.parse_qs(u.query))
 
     def do_POST(self):

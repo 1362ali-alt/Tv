@@ -316,3 +316,176 @@ player's side list, opening it immediately when there is more than one episode
   `getPlayerFlag()`. Both are now stored (`_srv_tfPlayerFlag`) and surfaced in
   `/api/config.server`; the port has one MSE/VLC player, so there is no second
   activity to select — recorded, no code change.
+
+---
+
+## G. Round-43 audit — parameter shapes and the remote-control WebSockets
+
+Third pass with the same method (read the decompiled call site, then read our
+call site, then reconcile). Two findings changed the method itself:
+
+**Method correction 1 — the "zero call sites" test had a blind spot.**
+Round 41 counted call sites with `getUrl("Tag")`. The APK also builds tags by
+*concatenation*: `getUrl("GetWelcomWord?mac=" + mac)`
+(`WelcomeStyleOtherActivity.getWelcomeWordData():332-338`). A regex anchored on
+the closing quote misses those. Every tag previously rejected as dead was
+re-tested against a substring scan (any string literal containing the tag name,
+both versions). Result: all 13 still have **zero** references — the C-section
+rejections stand. `GetWelcomWord` and `GetSubtitleStyle` were already
+implemented, so nothing was missed in the shipped code.
+
+**Method correction 2 — a parameter census over a fixed text tail over-reports.**
+Extracting `[?&]name=` from a ~1000-char window after `getUrl(...)` bleeds into
+the next statement, and dict-built parameters on our side are invisible to it.
+Of 19 flagged tags, most were artifacts. Every row below was confirmed by
+reading both sides in full.
+
+### G1 — `GetAdvImage` had no `languageCode` support
+`StyleOneHomePageFragment.getWifiBgPic():112-128` (and the StyleTwo twin) send
+`?mac=&type=15&languageCode={getSelectLanguage() != 0 ? 1 : 2}`. Every other
+call site sends only `mac` and `type`. `Api.get_adv_image()` could not express
+the third parameter, so that screen could never be ported faithfully.
+**Fix:** optional `language_code` argument, omitted unless a caller passes it;
+`PARAM_ALIAS["languageCode"]` added so `/api/call` can reach it.
+**Census of all 13 `type` values** (each verified at its call site): 0 main PPT,
+1 welcome PPT, 2 title, 3 live watermark, 5 `BaseActivity`, 9 home picture ad,
+11 boot/city lookup, 12 manager signature, 13 service picture, 14 wakeup
+picture, 15 wifi background, 17 welcome-word title, 18 home-page picture. The
+six our UI uses (0, 1, 2, 3, 12, 17) are all genuine — no invented types.
+
+### G2 — `apk/getClientBackgroundVideos` sent a parameter that does not exist
+`MainStyleThirdActivity.getBgVideo():958` builds `?mac=` only. Our
+`get_bg_videos(type_=0)` always appended `type=0`. A strict head-end may reject
+an unknown parameter or answer differently.
+**Fix:** `type` defaults to `None` and is sent only when a caller asks.
+
+### G3 — `apk/getWeatherDays` sent `mac`
+`BaseApplication.getWeather():518-524` and both welcome activities call
+`getUrl("apk/getWeatherDays")` with **no parameter at all** — the head-end
+answers for the city already held in `Settings.city`.
+**Fix:** no parameters.
+
+### G4 — `GetHotel` sent `mac` and could not send `typeId`
+`HotelIntroduceActivity:87` sends nothing; `HotelIntroAlbumActivity:64` sends
+`.params("typeId", getIntent().getIntExtra("ALBUM_TYPE_ID", -1))`. Neither
+sends `mac` — ours was invented.
+**Fix:** optional `type_id`; `mac` dropped.
+
+### G5 — `GetMusicList` hardcoded the wrong language (real user-visible bug)
+`MusicDetailActivity.getAlbumMusicList():124-129` sends
+`?albumId=&tvType=0&languageType={IptvSP.getSelectLanguage()}`, and
+`getSelectLanguage()` is `kv.decodeInt("select_language_flag", 1)` — **default
+1**. Our backend defaulted `language_type=0` and `app.js:3413` passed `0`
+explicitly, so the port always requested the *other* language's track list.
+**Fix:** the backend now defaults to the stored `select_language_flag`; the UI
+no longer overrides it.
+*Not a defect:* `StyleThreeMusicActivity:113` keys the same tag by
+`musicCategoryId` (intent `MUSIC_TYPE_ID`). That is a different screen; its
+variant is recorded here rather than ported, since our UI follows Style One.
+
+### G6 — `GetSubtitleStyle` sent `mac`
+`MyService.getSubtitleStytle():118-123` passes the bare `getUrl(...)` to
+`HttpUtil` with no query. **Fix:** no parameters.
+
+### G7 — the control WebSockets never acknowledged (dead channel)
+`WebSocketService$1.onOpen():33-40` calls `sendMsg()`, and
+`onMessage():19-28` calls `sendMsg()` **before** dispatching. `sendMsg():187-197`
+sends `WebSocketSendDataBean{status:200, msg:"成功", hotelId:"201",
+roomNumber:"8688"}` — note the literals `201`/`8688`, which are *not* the
+request headers' `1001`/`1001` (`initSocketClient():150-151`). Our client sent
+`{"type":"ping"}` every 20 s instead, a shape the head-end does not define, and
+never acknowledged a single message.
+**Fix:** `WsClient` gained an `on_open` hook; `WsManager.ACK` is the exact bean
+JSON, sent on open and after every inbound frame. Verified over a real socket:
+the mock records two acks per exchange.
+
+### G8 — the room-volume socket parsed the wrong bean
+`VolumeWebSocketService.initSocketClient():81-95` opens
+`ws://{ser}/iptv2/websocket/{URLEncoder.encode(roomNumber)}` and decodes
+**`VolWebSocketBean{mute:boolean, roomNumber:String, type:int}`**
+(`VolumeWebSocketService$1.onMessage():13-31`), applying it only when it differs
+from the current mute flag. Our `_on_vol` parsed `control_type`/`value` — the
+*other* socket's schema — so **no message ever matched** and the whole room
+socket was inert.
+**Fix:** `_on_vol` now decodes `mute`, ignores repeats, remembers the pre-mute
+level, and restores it on unmute.
+
+### G9 — `type` is a String, and pings were answered with empty text frames
+`WebSocketRecvDataBean.type` is `String` and `dealPrgData():70-82` dispatches
+with `contentEquals("1")`/`"2"`/`"3"`. Our comparison was numeric, so a
+spec-compliant head-end sending `"1"` never dispatched. Separately,
+`WsClient.run()` answered a server **ping** with a zero-length **TEXT** frame
+instead of a **PONG** (opcode `0xA`), which a strict peer reads as garbage.
+**Fix:** `type` is normalised via `str()`; `_send_frame()` added and ping →
+`0x8A` pong; inbound pongs now reset the heartbeat timer.
+
+### G10 — every control message was dropped on the floor
+`_on_prg` re-emitted raw JSON to `self.listeners`, and **`add_listener()` had
+zero callers** in the whole repository. There was also no path from the backend
+to the browser, so a head-end "force channel change" could never reach the UI.
+`dealPrgData():70-102` semantics now implemented in full:
+- `type "1"` → live change. `LivePlayerActivity:774-791` reads `value` as
+  `dest_prg_info`: an **integer is a 1-based channel number**, converted to a
+  0-based position with `-1` clamped to `0`; anything else is a **channel
+  name** (`isEnterPrgStr = 1`).
+- `type "2"` → VOD control; the APK only logs it (`:76-78`). Surfaced as
+  `prg_other` for diagnostics rather than silently swallowed.
+- `type "3"` → volume, dispatched by **`control_type`**, not `type`.
+
+**Fix:** a bounded 100-entry event queue with a monotonic `seq`, drained by
+`GET /api/ws/events?after=N`, plus `drainWsEvents()`/`startWsPoller()`/
+`jumpToChannelIndex()`/`jumpToChannelName()`/`setVolumePct()` in `app.js`
+(1.2 s poll, wired into `boot()`).
+**Route-placement bug found while verifying:** the endpoint was first added
+inside `do_POST`, so every browser GET returned `{"error":"not found"}`. Moved
+into `do_GET` and re-verified end to end.
+
+### G11 — the handshake over-read swallowed the first frame (data loss)
+`WsClient._connect()` looped `recv(4096)` until it saw `\r\n\r\n` and discarded
+everything after it. A head-end that pushes a command immediately after the
+upgrade delivers the 101 response **and the first frame in one segment** — those
+bytes were thrown away, so the first control message vanished and the reader
+then blocked until timeout. Reproduced live: the mock sent
+`{"mute":true,...}` straight after the handshake and the client logged
+`TimeoutError` with an empty event queue.
+**Fix:** the remainder is kept in `self._rbuf` and `_recv_exact()` drains it
+before touching the socket. Covered by deterministic tests (a scripted socket
+returning both in one `recv`, plus a 126-length frame split across the
+boundary).
+
+### G12 — an explicit volume left the room muted
+After G8/G10 were wired, an end-to-end run showed `{"volume": 55,
+"muted": true}` — the level changed but the mute flag did not, so `applyVolume()`
+in the UI would have kept the player silent while reporting 55.
+`dealVolumeData():104-134` keeps no separate mute flag: muting *is* volume 0
+with the old level remembered, and it always ends in `setStreamVolume(...)`.
+**Fix:** for `control_type` 1/2/4, a resulting level > 0 clears `muted` and
+refreshes the remembered pre-mute level. `control_type` 3 (`on`/`off`) is
+exempt so it still mutes.
+
+### Verified end to end against the mock head-end
+`tools/mock_iptv_server.py` now answers the WebSocket upgrade on both paths and
+exposes `GET /mock/ws?kind=prg|vol&...` to inject a control message and
+`?log=1` to dump what it received. Observed with the real backend running:
+force-channel `value=9` → `channel_number: 8`; `value="GEM SPORT HD"` →
+`channel_name`; `type=3&control_type=4&value=55` → volume 55 and unmuted;
+room `mute=1` → volume 0, `mute=0` → level restored; two acks per exchange.
+
+### Tests
+`tools/smoke/test_ws.py` — **58 assertions, 0 failures**, in three layers:
+unit (bean schemas, all volume cases, malformed payloads, the event queue, the
+ack JSON), wire (a real TCP server: handshake, request line, both literal
+headers, ack-on-open, ack-after-message, PONG opcode, decoded event), and a
+deterministic G11 regression. `tools/smoke/test_picker.js` still passes
+(35 assertions) — no regression in the round-39/42 playback work.
+
+### Not defects (round 43)
+- `GetWelcomWord?mac=` and `GetSubtitleStyle` were already implemented; only
+  the latter's spurious `mac` was wrong (G6).
+- The 13 remaining unreferenced WebTag values stay unimplemented — re-verified
+  with the corrected substring method on **both** versions (2.7.2.06 and
+  2.7.1.71), still zero references. Their parameter shapes are unknowable, and
+  inventing them is what produced G2/G3/G4/G6 in the first place.
+- `type=15` wifi-background screen and the StyleThree `musicCategoryId` music
+  variant are absent from our UI by design (round 41: no visual parity
+  required); the backend can now express both if they are ever added.

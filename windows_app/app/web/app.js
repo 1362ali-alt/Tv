@@ -96,6 +96,8 @@ const S = {
   weatherToday: null,      // EVENT_TODAY_WEATHER, sticky for the main screen
   /* MainStyleThirdActivity fields */
   isShowPackage: false, isShowEpgInfo: false, isShowAppInMenu: false, recordMode: 0,
+  /* G10: head-end remote control drained from /api/ws/events */
+  wsSeq: 0, wsPoll: null,
 };
 
 /* ----------------------------- i18n ----------------------------- */
@@ -470,6 +472,7 @@ async function boot() {
      backend has been running since BaseApplication.onCreate(). */
   enterPingServer();
   startConnectionPoll();
+  startWsPoller();          /* G10: drain the head-end's remote-control channel */
 }
 
 /* BaseApplication's Timer(task, 2000, 5000) keeps isConnected() current inside
@@ -2836,6 +2839,63 @@ function bumpVolume(d) {
 }
 function toggleMute() { S.muted = !S.muted; applyVolume(); apiPost("/api/volume", { muted: S.muted }); }
 function applyVolume() { const v = $("#video"); v.volume = S.volume; v.muted = S.muted; }
+function setVolumePct(p) {                 // remote control speaks in 0..100
+  S.volume = Math.max(0, Math.min(1, (Number(p) || 0) / 100));
+  applyVolume();
+  const o = $("#vol-osd");
+  if (o) {
+    o.hidden = false;
+    $("#vol-fill").style.width = (S.volume * 100) + "%";
+    $("#vol-num").textContent = Math.round(S.volume * 100);
+    clearTimeout(S._volT); S._volT = setTimeout(() => o.hidden = true, 1600);
+  }
+}
+
+/* G10 (round 39): the head-end's remote control arrives on the backend's two
+   WebSockets (WebSocketService /dx-admin/websocket/{mac} and
+   VolumeWebSocketService /iptv2/websocket/{room}), which a browser page cannot
+   hold itself. The backend queues each decoded message and this poller drains
+   it, so a voice/remote "change channel" or "mute the room" command now
+   actually reaches the player instead of being dropped.
+   WebSocketService.dealPrgData():70-82 treats type "1" as a live change and
+   type "3" as volume; LivePlayerActivity:774-791 reads value as a 1-based
+   channel NUMBER or, when it is not an integer, as a channel NAME. */
+async function drainWsEvents() {
+  try {
+    const r = await fetch("/api/ws/events?after=" + (S.wsSeq || 0));
+    const j = await r.json();
+    if (!j || !j.events || !j.events.length) return;
+    S.wsSeq = j.seq || S.wsSeq || 0;
+    j.events.forEach(ev => {
+      if (ev.kind === "prg") {
+        if (ev.channel_number != null) jumpToChannelIndex(ev.channel_number);
+        else if (ev.channel_name) jumpToChannelName(ev.channel_name);
+      } else if (ev.kind === "vol") {
+        S.muted = !!ev.muted;
+        setVolumePct(ev.volume);
+      }
+    });
+  } catch (e) {}
+}
+function jumpToChannelIndex(i) {
+  /* LivePlayerActivity:783-786 already subtracted 1 and clamped -1 to 0. */
+  const list = S.channels || [];
+  if (!list.length) return;
+  const idx = Math.max(0, Math.min(list.length - 1, i | 0));
+  if (S.playerCtx) S.playerCtx.index = idx;
+  playItem(list[idx]);
+}
+function jumpToChannelName(name) {
+  const list = S.channels || [];
+  const n = String(name || "").trim().toLowerCase();
+  const idx = list.findIndex(c => String(c.name || "").trim().toLowerCase() === n);
+  if (idx >= 0) jumpToChannelIndex(idx);
+}
+function startWsPoller() {
+  clearInterval(S.wsPoll);
+  S.wsPoll = setInterval(drainWsEvents, 1200);
+  drainWsEvents();
+}
 
 /* ----------------------------- VOD ----------------------------- */
 let vodTypes = [], vodCur = null;
@@ -3410,7 +3470,11 @@ async function openMusic() {
 }
 async function loadMusic(albumId) {
   try {
-    const list = (await apiGet("music_list", { albumId: albumId, language_type: 0 })) || [];
+    /* G5: MusicDetailActivity.getAlbumMusicList():127 sends
+       languageType = IptvSP.getSelectLanguage(); the hardcoded 0 always asked
+       for the other language's track list. Omit it and the backend fills in
+       the stored select_language_flag (the APK's own default is 1). */
+    const list = (await apiGet("music_list", { albumId: albumId })) || [];
     const g = $("#music-grid"); g.innerHTML = "";
     (Array.isArray(list) ? list : []).forEach(m => {
       const d = el("div", "food-item focusable");

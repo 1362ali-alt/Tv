@@ -618,11 +618,23 @@ class Api(object):
     def update_vod_click(self, vod_id):
         return api_get("UpdateVodClickRate", {"vodId": vod_id})
 
-    def get_adv_image(self, type_):
+    def get_adv_image(self, type_, language_code=None):
         """GetAdvImage?mac=&type= -> List<String> of paths under /iptv2/manager/
         (getImagePath). type 1 = welcome background slideshow (PPT),
-        type 3 = live-player watermark, type 12 = hotel-manager signature."""
-        return api_get("GetAdvImage", self._m({"type": type_}))
+        type 3 = live-player watermark, type 12 = hotel-manager signature,
+        0/2 = main-page PPT and title, 9 = home picture ad, 11 = city lookup,
+        13 = service picture, 14 = wakeup picture, 17 = welcome-word title,
+        18 = home-page picture (all 13 values censused from the APK).
+
+        G1 (round 39): exactly ONE call site adds a third parameter -
+        StyleOneHomePageFragment.getWifiBgPic():117 and the StyleTwo twin send
+        type=15 with languageCode = 1 when getSelectLanguage() != 0 else 2.
+        Optional here so that screen can be ported faithfully; no other type
+        takes it."""
+        p = {"type": type_}
+        if language_code is not None:
+            p["languageCode"] = language_code
+        return api_get("GetAdvImage", self._m(p))
 
     def get_adv_video_em(self):
         """GetAdvVideoEM?mac= -> List<String> (WebTag.TAG_BOOT_VIDEO).
@@ -659,8 +671,12 @@ class Api(object):
     def get_scenery(self):
         return api_get("GetScenery")
 
-    def get_hotel(self):
-        return api_get("GetHotel", self._m())
+    def get_hotel(self, type_id=None):
+        """G4 (round 39): the two GetHotel call sites send either NOTHING
+        (HotelIntroduceActivity:87) or typeId (HotelIntroAlbumActivity:64,
+        .params("typeId", getIntent().getIntExtra("ALBUM_TYPE_ID", -1))).
+        Neither sends mac - the port's ?mac= was invented."""
+        return api_get("GetHotel", None if type_id is None else {"typeId": type_id})
 
     def get_hotel_type(self):
         return api_get("GetHotelType")
@@ -727,7 +743,16 @@ class Api(object):
     def get_music_category(self):
         return api_get("GetMusicCategory", self._m())
 
-    def get_music_list(self, album_id, language_type=0):
+    def get_music_list(self, album_id, language_type=None):
+        """G5 (round 39): MusicDetailActivity.getAlbumMusicList():124-129 sends
+        ?albumId=&tvType=0&languageType={IptvSP.getSelectLanguage()}, and
+        getSelectLanguage() defaults to 1 (kv.decodeInt("select_language_flag",
+        1)). The port hardcoded 0, i.e. always asked for the OTHER language's
+        track list. Defaults to the stored flag now.
+        (StyleThreeMusicActivity:113 is a different screen and keys the list by
+        musicCategoryId instead of albumId.)"""
+        if language_type is None:
+            language_type = SETTINGS.get("select_language_flag", 1)
         return api_get("GetMusicList", {
             "albumId": album_id, "tvType": 0, "languageType": language_type})
 
@@ -746,13 +771,23 @@ class Api(object):
         return api_get("GetVersion")
 
     def get_weather_days(self):
-        return api_get("apk/getWeatherDays", self._m())
+        """G3 (round 39): BaseApplication.getWeather():518 and the two welcome
+        activities call getUrl("apk/getWeatherDays") with NO parameter at all -
+        not even mac; the head-end answers for the city it already has in
+        Settings.city. The port appended ?mac=."""
+        return api_get("apk/getWeatherDays")
 
     def get_bg_musics(self):
         return api_get("apk/getClientBackgroundMusics", self._m())
 
-    def get_bg_videos(self, type_=0):
-        return api_get("apk/getClientBackgroundVideos", self._m({"type": type_}))
+    def get_bg_videos(self, type_=None):
+        """G2 (round 39): MainStyleThirdActivity.getBgVideo():958 (and the
+        Fourth/First/Second twins) build ONLY "?mac=" - there is no type
+        parameter on this tag. The port always appended type=0, which a strict
+        head-end may reject or answer differently. Sent only when a caller
+        explicitly asks for one."""
+        return api_get("apk/getClientBackgroundVideos",
+                       self._m() if type_ is None else self._m({"type": type_}))
 
     def get_in_stream(self):
         return api_get("GetInStream", self._m())
@@ -761,7 +796,9 @@ class Api(object):
         return api_get("GetSubtitles", self._m())
 
     def get_subtitle_style(self):
-        return api_get("GetSubtitleStyle", self._m())
+        """G6 (round 39): MyService.getSubtitleStytle():118-123 passes the bare
+        getUrl("GetSubtitleStyle") to HttpUtil with no query at all."""
+        return api_get("GetSubtitleStyle")
 
     # ---- round 39: the two WebTag values that were missing here AND have a
     # real call site in the shipped app. The other fourteen (GetFavorite,
@@ -806,6 +843,9 @@ PARAM_ALIAS = {
     "wakeupTime": "wakeup_time",
     "orderId": "order_id",
     "roomNumber": "room_number",
+    # G1 (round 39): GetAdvImage?type=15 also takes languageCode
+    # (StyleOneHomePageFragment.getWifiBgPic():117)
+    "languageCode": "language_code",
     # F2 (round 39): AddVodRecord's own query keys (VodPlayerActivity:494-501)
     "vodName": "vod_name",
     "consumeId": "consume_id",
@@ -3519,16 +3559,20 @@ def dispatch_api_call(ep, params):
 # --------------------------------------------------------------------------- #
 class WsClient(threading.Thread):
     def __init__(self, url, on_message=None, headers=None, heartbeat=20.0,
-                 name="ws"):
+                 name="ws", on_open=None):
         super(WsClient, self).__init__(daemon=True)
         self.url = url
         self.on_message = on_message
+        # G7: WebSocketService$1.onOpen():33-40 calls sendMsg() the moment the
+        # handshake succeeds, so the manager needs an open hook to ack with.
+        self.on_open = on_open
         self.headers = headers or {}
         self.heartbeat = heartbeat
         self.name = name
         self.sock = None
         self.connected = False
         self.stop_flag = False
+        self._rbuf = b""        # G11: bytes read past the handshake terminator
 
     def _connect(self):
         p = urllib.parse.urlsplit(self.url)
@@ -3556,10 +3600,26 @@ class WsClient(threading.Thread):
             resp += chunk
         if b"101" not in resp.split(b"\r\n")[0]:
             raise IOError("ws handshake refused")
+        # G11: recv(4096) can return the 101 response AND the first WebSocket
+        # frame in one read - a head-end that pushes a command straight after
+        # the upgrade does exactly that. Those trailing bytes used to be thrown
+        # away, silently losing the first control message; carry them into the
+        # frame reader instead.
+        self._rbuf = resp.split(b"\r\n\r\n", 1)[1]
         self.connected = True
+        if self.on_open:
+            try:
+                self.on_open()
+            except Exception:
+                pass
 
     def _recv_exact(self, n):
         buf = b""
+        # G11: drain whatever the handshake read over-consumed first.
+        if self._rbuf:
+            take = self._rbuf[:n]
+            self._rbuf = self._rbuf[len(take):]
+            buf += take
         while len(buf) < n:
             c = self.sock.recv(n - len(buf))
             if not c:
@@ -3586,7 +3646,15 @@ class WsClient(threading.Thread):
         if not self.connected:
             return
         data = text.encode("utf-8")
-        header = bytearray([0x81])
+        self._send_frame(0x81, data)
+
+    def _send_frame(self, first, data):
+        """G9: a ping must be answered with a PONG (opcode 0xA), not with an
+        empty TEXT frame - the previous code replied to every server ping with
+        a zero-length text message, which a strict head-end reads as garbage."""
+        if not self.connected:
+            return
+        header = bytearray([first])
         n = len(data)
         mask = os.urandom(4)
         if n < 126:
@@ -3621,7 +3689,10 @@ class WsClient(threading.Thread):
                     if op == 0x8:
                         break
                     if op == 0x9:  # ping -> pong
-                        self.send_text("")
+                        self._send_frame(0x8A, b"")
+                        continue
+                    if op == 0xA:  # pong: no heartbeat owed
+                        last_hb = time.time()
                         continue
                     if op in (0x1, 0x0) and payload:
                         last_hb = time.time()
@@ -3646,14 +3717,43 @@ class WsClient(threading.Thread):
 
 
 class WsManager(object):
-    """Runs both Android WebSocket services."""
+    """Runs both Android WebSocket services.
+
+    Round 39 (G7-G10) rewrote this class against the decompiled sources:
+      WebSocketService.initSocketClient():138-153  ws://{serAddress}/dx-admin/websocket/{mac}
+        headers hotel_id=1001, room_number=1001 (both LITERAL, :150-151)
+        schema  WebSocketRecvDataBean{control_type:int, type:String, value:String}
+        onOpen  -> sendMsg() (:37); onMessage -> sendMsg() then dealPrgData()
+                  (WebSocketService$1:19-28)
+        ack     WebSocketSendDataBean{status:200, msg:"成功",
+                  hotelId:"201", roomNumber:"8688"} (:187-197)
+        dealPrgData():68-102 dispatches on getType() COMPARED WITH
+                  contentEquals("1")/"2"/"3" - i.e. a STRING, not an int.
+                  "1" live channel change, "2" VOD (logged only), "3" volume.
+      VolumeWebSocketService.initSocketClient():81-95
+        ws://{serAddress}/iptv2/websocket/{URLEncoder.encode(roomNumber)}
+        schema  VolWebSocketBean{mute:boolean, roomNumber:String, type:int}
+        onMessage applies the value ONLY when it differs from the current mute
+                  flag (VolumeWebSocketService$1:24-29).
+    """
+
+    ACK = json.dumps({"status": 200, "msg": "\u6210\u529f",
+                      "hotelId": "201", "roomNumber": "8688"},
+                     ensure_ascii=False)
 
     def __init__(self):
         self.prg = None
         self.vol = None
         self.volume = 45
         self.muted = False
+        # dealVolumeData():122-124 keeps the pre-mute level so that "off"
+        # restores it instead of unmuting to whatever was last set.
+        self._pre_mute_volume = 45
         self.listeners = []
+        # G10: the browser cannot hold a socket to the head-end, so control
+        # messages are queued here and drained through /api/ws/events.
+        self.events = collections.deque(maxlen=100)
+        self.event_seq = 0
         self.lock = threading.RLock()
 
     def add_listener(self, fn):
@@ -3665,29 +3765,136 @@ class WsManager(object):
                 fn(kind, payload)
             except Exception:
                 pass
+        try:
+            with self.lock:
+                self.event_seq += 1
+                payload = dict(payload) if isinstance(payload, dict) else {"raw": payload}
+                payload["kind"] = kind
+                payload["seq"] = self.event_seq
+                self.events.append(payload)
+        except Exception:
+            pass
+
+    def drain_events(self, after=0):
+        """/api/ws/events?after=N -> every queued control message with seq > N."""
+        with self.lock:
+            out = [e for e in self.events if e.get("seq", 0) > (after or 0)]
+            return {"events": out, "seq": self.event_seq}
+
+    def _ack(self, client):
+        """G7: sendMsg() is called on open AND after every inbound frame."""
+        try:
+            if client is not None:
+                client.send_text(self.ACK)
+        except Exception:
+            pass
 
     def _on_prg(self, text):
+        """WebSocketService$1.onMessage():13-31 -> dealPrgData():68-102."""
+        self._ack(self.prg)
         try:
             msg = json.loads(text)
         except Exception:
             return
-        self._emit("prg", msg)
+        if not isinstance(msg, dict):
+            return
+        # getType() is a String in the bean, so compare as a string; a numeric
+        # JSON value is normalised rather than dropped.
+        t = str(msg.get("type", ""))
+        ctl = msg.get("control_type", 0)
+        try:
+            ctl = int(ctl)
+        except Exception:
+            ctl = 0
+        val = msg.get("value", "")
+        if t == "1":
+            # "语音控制直播" - force a channel change. LivePlayerActivity:774-791
+            # reads value as dest_prg_info: an integer means channel NUMBER
+            # (1-based, converted to a 0-based position, with -1 clamped to 0),
+            # anything else is a channel NAME.
+            num = None
+            try:
+                num = int(str(val).strip())
+            except Exception:
+                num = None
+            ev = {"control_type": ctl, "value": val,
+                  "channel_number": None if num is None else max(0, num - 1),
+                  "channel_name": None if num is not None else str(val)}
+            self._emit("prg", ev)
+        elif t == "3":
+            # "语音控制音量" -> dealVolumeData():104-134, dispatched by
+            # control_type (NOT by type, which is always "3" here).
+            self._apply_volume(ctl, val)
+        else:
+            # t == "2" is VOD control and the APK only logs it (:76-78); every
+            # other value is unhandled there too. Surface it for diagnostics
+            # instead of swallowing it silently.
+            self._emit("prg_other", {"type": t, "control_type": ctl, "value": val})
+
+    def _apply_volume(self, ctl, val):
+        """dealVolumeData():104-134. value is a String; isIntegerValue() gates
+        the arithmetic cases, and case 3 compares against "on"/"off"."""
+        s = "" if val is None else str(val).strip()
+        try:
+            n = int(s)
+            numeric = True
+        except Exception:
+            n = 0
+            numeric = False
+        v = self.volume
+        if ctl == 1 and numeric:
+            v = v + n
+        elif ctl == 2:
+            v = v - n
+        elif ctl == 3:
+            if s == "on":
+                self._pre_mute_volume = v
+                v = 0
+                self.muted = True
+            elif s == "off":
+                v = self._pre_mute_volume
+                self.muted = False
+        elif ctl == 4 and numeric:
+            v = n
+        self.volume = max(0, min(100, v))
+        # G12: dealVolumeData() ends with setStreamVolume(..., currentVolume)
+        # and keeps no separate mute flag - muting IS volume 0 with the old
+        # level remembered. So an explicit non-zero level arriving while the
+        # room is muted must make it audible again; leaving muted=True here
+        # reported "volume 55" to the UI while the player stayed silent.
+        if ctl != 3 and self.volume > 0:
+            self.muted = False
+            self._pre_mute_volume = self.volume
+        self._emit("vol", {"volume": self.volume, "muted": self.muted,
+                           "control_type": ctl})
 
     def _on_vol(self, text):
+        """VolumeWebSocketService$1.onMessage():13-31 - a DIFFERENT schema from
+        the program channel: VolWebSocketBean{mute, roomNumber, type}. G8: the
+        port used to parse control_type/value here, which never matched, so the
+        whole room-volume socket was inert."""
         try:
             msg = json.loads(text)
         except Exception:
             return
-        t = msg.get("type")
-        if t == 1:
-            self.volume = max(0, min(100, self.volume + int(msg.get("value", 5))))
-        elif t == 2:
-            self.volume = max(0, min(100, self.volume - int(msg.get("value", 5))))
-        elif t == 3:
-            self.muted = not self.muted
-        elif t == 4:
-            self.volume = max(0, min(100, int(msg.get("value", self.volume))))
-        self._emit("vol", {"volume": self.volume, "muted": self.muted})
+        if not isinstance(msg, dict) or "mute" not in msg:
+            return
+        try:
+            m = bool(msg.get("mute"))
+        except Exception:
+            return
+        # :24 - "if (mute == current) return": a repeated state is ignored.
+        if m == self.muted:
+            return
+        self.muted = m
+        if m:
+            self._pre_mute_volume = self.volume
+            self.volume = 0
+        else:
+            self.volume = self._pre_mute_volume
+        self._emit("vol", {"volume": self.volume, "muted": self.muted,
+                           "room": msg.get("roomNumber", ""),
+                           "type": msg.get("type", 0)})
 
     def start(self):
         with self.lock:
@@ -3695,7 +3902,8 @@ class WsManager(object):
                 url = "ws://%s/dx-admin/websocket/%s" % (
                     SETTINGS.ser_address(), SETTINGS.get("device_mac"))
                 self.prg = WsClient(url, on_message=self._on_prg, headers={
-                    "hotel_id": "1001", "room_number": "1001"}, name="prg")
+                    "hotel_id": "1001", "room_number": "1001"}, name="prg",
+                    on_open=lambda: self._ack(self.prg))
                 self.prg.start()
             room = SETTINGS.get("iptv_room_number")
             if room and (self.vol is None or not self.vol.is_alive()):
@@ -3914,6 +4122,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(vlc_fetch_state())
             if path == "/api/ffmpeg/status":
                 return self._json(ffmpeg_fetch_state())
+            if path == "/api/ws/events":
+                # G10: the browser polls this to receive the head-end's remote
+                # control (force channel change / room volume). after = last seq.
+                # NOTE: this must live in do_GET - the UI fetches it, and a copy
+                # accidentally placed in do_POST answers 404 to every poll.
+                try:
+                    after = int((q.get("after") or ["0"])[0])
+                except Exception:
+                    after = 0
+                return self._json(WS.drain_events(after))
             if path == "/api/connection":
                 # BaseApplication.isConnected() + PingServerActivity state: the
                 # UI reads this to know whether the live-TV menu may open.
@@ -4042,6 +4260,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/ws/start":
             WS.start()
             return self._json({"ok": True})
+
         if u.path == "/api/connection/retry":
             # Settings -> "reconnect": run the whole boot handshake again.
             return self._json({"ok": True, "connection": CONNECTION.retry()})
