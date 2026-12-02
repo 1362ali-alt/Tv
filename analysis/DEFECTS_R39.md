@@ -719,6 +719,20 @@ replays the same source, so a network counter cannot observe it in jsdom); and
 repeated events are bounded, reaching the panel on the third attempt with the
 honest headline. No console errors.
 
+### H9 — `.gitignore` un-ignored the two build outputs
+`dist/*` was followed by `!dist/*.zip` so the committed APK code/diff bundles
+would survive — but that also un-ignored **every** zip in `dist/`, including the
+two build outputs: a 99,710,252 B portable bundle and a 12,604,224 B source
+bundle. `MANIFEST.json` records both as `in_git: false` with the reason "at the
+100 MB single-file limit of both GitHub and Drive", yet nothing enforced it. Any
+`git add -A` run after a build would have committed ~112 MB of binaries.
+
+**Fix:** two explicit patterns after the un-ignore rule —
+`dist/PARDIK-IPTV-PORTABLE-*.zip` and `dist/PARDIK-SOURCE-*.zip`. **Verified:**
+both new outputs report IGNORED, while all three APK evidence bundles (which the
+register cites by name) remain tracked, and `git add -A` stages only
+`.gitignore` and `dist/MANIFEST.json`.
+
 ### Environment and verification for this round
 Real ffmpeg `n9.0.2` at `vendor/ffmpeg` (git-ignored), mock head-end on :8030
 (`MOCK_PROTOCOL=mscore MOCK_TSM=1`), backend on :8799 with `IPTV_FFMPEG` set.

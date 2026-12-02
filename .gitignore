@@ -26,6 +26,14 @@ vendor/
 !dist/PARDIK-SMART-IPTV-Win10-x64-2.7.1.71.zip
 !dist/PARDIK-SMART-IPTV-Win10-x64-2.7.2.06.zip
 !dist/PARDIK-IPTV-RonikaPalace-Kohak-Win10-x64-2.7.2.06.zip
+# H9 (round 44): the !dist/*.zip rule above un-ignores EVERY zip in dist/, which
+# quietly included the two build outputs - a 99.7 MB portable bundle and a
+# 12.6 MB source bundle. MANIFEST.json records both as in_git:false (they are
+# Drive-only, at the 100 MB single-file limit), but nothing enforced that: any
+# `git add -A` after a build would have committed ~112 MB of binaries. The APK
+# code/diff bundles above stay tracked - they are the evidence the register cites.
+dist/PARDIK-IPTV-PORTABLE-*.zip
+dist/PARDIK-SOURCE-*.zip
 analysis/out/dex_strings.txt
 analysis/res_decoded/public.xml
 analysis/res_decoded/values-strings.xml
