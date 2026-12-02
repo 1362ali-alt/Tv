@@ -50,6 +50,7 @@ if [ "$MODE" = "source" ]; then
        tools/smoke/test_p1_vlc_dedupe.py tools/smoke/test_p1_vlc_spawn.js \
        tools/smoke/test_p2_hd_dropout.py tools/smoke/test_p3_start_latency.py \
        tools/smoke/test_p4_stale_error.py \
+       tools/smoke/test_slim_boot.js \
        tools/smoke/package.json tools/smoke/package-lock.json \
        "$STAGE/PARDIK-SOURCE/smoke/" 2>/dev/null || true
     cat > "$STAGE/PARDIK-SOURCE/TESTING.txt" <<'TEOF'
