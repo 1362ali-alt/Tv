@@ -47,6 +47,9 @@ if [ "$MODE" = "source" ]; then
     cp tools/smoke/test_ws.py tools/smoke/test_picker.js tools/smoke/smoke.js \
        tools/smoke/test_ad.js tools/smoke/test_h7_eof.py \
        tools/smoke/test_h8_ended.js \
+       tools/smoke/test_p1_vlc_dedupe.py tools/smoke/test_p1_vlc_spawn.js \
+       tools/smoke/test_p2_hd_dropout.py tools/smoke/test_p3_start_latency.py \
+       tools/smoke/test_p4_stale_error.py \
        tools/smoke/package.json tools/smoke/package-lock.json \
        "$STAGE/PARDIK-SOURCE/smoke/" 2>/dev/null || true
     cat > "$STAGE/PARDIK-SOURCE/TESTING.txt" <<'TEOF'

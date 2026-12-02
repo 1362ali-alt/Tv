@@ -755,3 +755,233 @@ adapter holds 169.254.0.21), `firewall_rules` (a Windows-only marker),
 (it does not listen on 9090 either), `headend_protocol` (`protocol=mscore` with
 no MStar middleware on this machine) and `multicast_recv` (0 bytes — no
 multicast in the sandbox).
+
+---
+
+## I. Round 46 — the execution/playback path, re-reconciled against the field
+
+Field report driving this round, verbatim in substance: the news channels are
+good; **sometimes several VLC windows open for no reason**; the IRIB bouquet is
+good but **HD channels drop out** (the resident's own diagnosis: a weak cable);
+**some channels still do not run at all**; start-up of the working channels
+improved but **must improve further**.
+
+Every item below was reproduced or measured before it was changed. The
+`analysis/HANDOFF_REPORT.md` open question #6 had already predicted P1 in round
+30 ("is there a state where the hand-off happens twice, or a hand-off to a dead
+group happens for no reason?"); the field confirmed it.
+
+### P1 — four VLC hand-off sites, no dedupe anywhere: several windows per channel
+`play_with_vlc()` did an unconditional `subprocess.Popen` with **no record of
+the process it had just started**, so every call opened one more window. On the
+page there were **four** independent `POST /api/external_player` sites (the
+`use_vlc_paly_live_prg` hand-off in `playItem`, the M1-new udp path in
+`showPlayerError`, the once-per-channel path, and the error-panel button) and
+**eight** triggers that reach `showPlayerError()` (hls.js fatal detail, setup
+exception, stall watchdog, audio-only detector, element error, H8 stream-ended,
+udp no-data, window js error). The udp path sat **earlier in the function than
+the `S._vlcHanded` guard** and had no guard of its own, and nothing tore the
+internal player down after a successful hand-off — so it kept failing and kept
+asking.
+
+**Measured before the fix:** `tools/smoke/test_p1_vlc_spawn.js` drove a real udp
+channel through the cascade and counted **four identical spawns**
+(`{"url":"udp://224.3.0.3:10003","title":"العالم"}` ×4) — four windows for one
+channel, exactly the field symptom.
+
+Separately, `S._vlcHanded` was set and **never cleared**, so a channel handed to
+VLC once could never be recovered again for the rest of the process even after
+the resident closed that window.
+
+**Fix, two layers.** Backend (the choke point every caller must pass): a
+`VLC_LOCK`-guarded single owned process — the same url inside
+`VLC_RESPAWN_SECS = 8` returns `ok/reused` without spawning; a different channel
+**terminates** the previous player instead of adding one; `force=true` is an
+explicit replay; a new `/api/external_player_stop` closes only the process *we*
+spawned. Page: one funnel `vlcHandoff()` that carries the shared
+once-per-channel guard and, on success, **destroys hls.js, clears the watchdogs
+and detaches `onended`/`onerror`** so no further trigger can fire from a stream
+VLC already owns; the guard is cleared on a fresh user-initiated play (the same
+lifetime H8's `endRetried` has); `stopExternalPlayer()` runs when the internal
+player is committed and when the resident leaves the player screen.
+`tools/smoke/test_p1_vlc_dedupe.py` counts **real `Popen` calls** with a fake
+`vlc.exe`, because that count is precisely the number of windows on screen.
+
+**Verified:** 27/27 backend assertions (five requests → one process; a different
+channel replaces rather than adds; both spellings `udp://224.3.0.2:10002` and
+`udp://@224.3.0.2:10002` dedupe to the same player — the sourceless-group
+rewrite runs *before* the comparison, which is load-bearing); and the page test
+now reports **1 window total**, with the 5-trigger cascade adding exactly one
+and two stop calls proving the page closes what it no longer needs.
+
+### P2 — a dropout cost the IGMP membership, and a capped socket was invisible
+Two things in our own code made an HD dropout worse than the cable did.
+
+**(a) Killing the join.** For a multicast session that had already delivered
+media the stall leash was `STALL_SECS_MC = 25`: 25 s without a new segment and
+the watchdog killed ffmpeg — which **drops the IGMP membership**, and on this
+head-end a dropped group goes cold again, so recovery costs another ~45-60 s. A
+transient glitch became a permanent outage, by the watchdog meant to report it.
+Worse, `_restart()` left `first_media` set, so the rejoin took the **20 s socket
+timeout and the short leash of an already-warm source** — three fast failures
+and a dead channel.
+
+**Fix:** `MC_RESUME_GRACE = 60` for a multicast session that already played (a
+first join keeps `MC_FIRST_GRACE = 75`, unicast keeps `STALL_SECS = 12`);
+`_restart()` clears `first_media` for multicast because a rejoin *is* a fresh
+join. The page still reacts at 15 s with its own stall watchdog, so the resident
+gets an immediate honest message and the VLC option while the backend holds the
+join. Both decisions are now methods (`socket_timeout_us()`, `stall_grace()`) so
+they can be asserted per state instead of trusted in a comment.
+
+**(b) The socket buffer.** ffmpeg asks for 8 MB and the OS silently grants what
+it likes — on Windows the ceiling is system-wide (AFD / `MaxUserUdpBuff`). An HD
+feed overruns a small socket and drops packets while a lower-bitrate news channel
+on the *same* cable plays fine: that is precisely "news is good, HD drops out",
+and it is **not** the cable. The warning was sitting unread in the log tail.
+
+**Fix:** `RCVBUF_RE` parses ffmpeg's own line, the session records
+`{"want", "got"}`, `/api/streams` exposes it, and `rcvbuf_note()` names it in the
+failure text on both the pre-media exit branch and the stopped-mid-watch branch,
+so the two causes can be told apart instead of both reading "no data".
+
+**Verified:** `tools/smoke/test_p2_hd_dropout.py` 21/21 — the leash for every
+state, the rejoin-is-fresh rule, the regex, the no-false-alarm cases (a
+full-size grant says nothing), and **end to end against a real ffmpeg run**: the
+cap was captured as `asked 8388608, granted 425984` and the resident-visible
+error names it.
+
+### P3 — a dead channel took 80.24 s to admit it
+Measured, not estimated: `tools/smoke/test_p3_start_latency.py` timed
+`/stream/play` for `udp://224.3.0.3:10003` at **80.24 s**. The cause was
+arithmetic: `-timeout 20000000` (20 s) kills ffmpeg on a silent group, the
+restart ladder ran twice more, and each attempt paid the same 20 s — three
+waits plus tick alignment. Two consequences beyond the delay: `MC_FIRST_GRACE =
+75` on the *alive* branch was **unreachable dead code** for a silent group
+(ffmpeg always died at 20 s first), and every `start()` re-ran
+`schedule_multicast_probe(force=True)`, so one channel produced **three probe
+passes** over three groups, up to 6 s each (blind pass then group-bind), of
+socket reads competing with the very feed being received.
+
+**Fix:** the restart ladder is for a source that **stopped mid-watch** — a
+session that never delivered a byte has already served its whole first-join
+grace, so the failure is named at once (`had_media` gate); the first join on a
+machine that *does* receive multicast is held for the full warm-up grace instead
+of being killed and re-joined (one join, held, so the picture appears the instant
+the head-end starts transmitting, with no gap to miss); a machine where nothing
+has ever flowed keeps the short 20 s fuse rather than being told a 75 s lie
+(`MULTICAST["ever"]`, set by the probe **and** by media actually arriving, since
+the list-load probe only visits three groups); the probe runs only on the first
+attempt; and the death note is written **once** instead of on every 5 s
+maintenance tick (minutes of identical `CONNECTION` lines were captured during
+the measurement).
+
+**Verified:** the same channel now answers in **21.5–24.6 s** (was 80.24 s),
+with `restarts = 0` (was 2), **one** probe pass (was three) and **one** death
+note. A working source still starts in **0.25–1.0 s** with its first segment at
+0.25 s — so the remux pipeline was never the bottleneck and was left alone.
+
+### P4 — a recorded failure was cached forever
+`StreamEngine.ensure()` replaced a session only when `s.error is None`, so once
+a source had recorded **any** error the engine returned that same dead session
+for the rest of the process: every later `/stream/play` answered the identical
+HTTP 500 and the only way back was restarting the app. On this head-end that is
+the common case, not a corner case — a channel selected during the cold-group
+warm-up records `no-data`, an HD feed that glitches once records a stall, and
+both stayed dead afterwards even once the group was flowing. It also feeds P1: a
+channel that can only ever answer 500 drives the page's error ladder on every
+attempt.
+
+Found by accident and then kept as the repro: `tools/mock_media/` had been wiped,
+`safe.ts` 404'd once, and it kept answering the **stale 404** after the file was
+regenerated.
+
+**Fix:** `error` became a property that stamps `error_at` on the first recorded
+failure (a property because `error` is assigned from five places and a rule that
+misses one silently keeps that failure cached); `ensure()` replaces a dead,
+errored session once its failure is older than `ERROR_RETRY_SECS = 20`, and that
+retry constructs the session with `clean=True`. The constant is published in
+`/api/config` so the test and the overlay follow the shipped value instead of
+hardcoding one that can drift.
+
+**Verified:** `tools/smoke/test_p4_stale_error.py` 11/11 — a missing source fails
+loudly in ~12 s, an immediate repeat is the *same* cached failure in 0.0 s (so a
+page polling a dead group cannot respawn ffmpeg in a tight loop), a retry inside
+the window still fails by design, and **after** it the same source answers
+**200 in 0.3 s** with a real playlist and a real 2,487,804-byte segment.
+
+### P5 — a stale playlist from a previous run was served as if fresh
+`playlist_for()` stops waiting the moment `index.m3u8` **exists**, and a session
+dir outlives the process that wrote it. So after any restart, the first request
+for a previously watched channel was served the *previous run's* playlist without
+waiting for ffmpeg at all.
+
+**Measured:** session dir `155d10c94a1de5fb` held a playlist with mtime
+**17:17:24** while the serving process started at **17:24:32** — 478 s stale —
+and `seg000.ts` answered in **0.02 s**. hls.js then requests segments
+`delete_segments` removed long ago, 404s, and the page walks its error ladder:
+one more way a VLC window appeared "for no reason", and one more way a working
+channel looked broken. It also silently falsified the P3 measurement until the
+0.02 s gave it away.
+
+**Fix:** `PROCESS_START` plus a purge of any inherited dir whose playlist
+predates this process. The in-process cases are untouched — a watchdog live
+restart and the reaper's deliberately-kept finished VOD sessions reuse the
+session **object**, so they never construct one over a dir they still own, and
+the media-sequence continuity that restart depends on survives.
+
+**Verified:** the same sources now answer in 0.25–0.27 s with the first segment
+at 0.25 s (real remux), and the P3 test's "first segment inside 5 s" assertion
+went from FAIL to PASS.
+
+### Method correction for this round
+Two of these were found only by **running** the code, and both would have
+survived review: the `shutil.rmtree` call added for P4 raised
+`NameError: name 'shutil' is not defined` at runtime, because `shutil` was
+imported *locally* inside the self-heal helper only — `py_compile` cannot see
+that, and neither can reading the diff. It was caught by
+`test_p4_stale_error.py` and fixed with a module-level import; `pyflakes` now
+reports **0 undefined names** across `iptv_backend.py`. Likewise P5 was found
+because a measurement came back *too fast* to be true (0.02 s), which is the same
+lesson as the retracted H7 sub-claim: a number that is not measured is a guess,
+and a guess about stream behaviour has already been wrong once in this register.
+
+### Environment and verification for this round
+Real ffmpeg `n9.0.2` at `vendor/ffmpeg` (restored from the `imageio-ffmpeg`
+wheel; git-ignored), mock head-end on :8030 with `MOCK_PROTOCOL=mscore
+MOCK_TSM=1` **and ffmpeg on PATH** so `ensure_media()` really generates
+`test.ts` / `safe.ts` / `seg000.ts` (starting it without ffmpeg silently serves
+no media and every playback test then 404s), backend on :8799.
+
+| check | result |
+|---|---|
+| `python3 tools/smoke/test_p1_vlc_dedupe.py` | **27 PASS / 0 FAIL** |
+| `BASE=… node tools/smoke/test_p1_vlc_spawn.js` | **1 VLC window** (was 4), ERRORS (0) |
+| `python3 tools/smoke/test_p2_hd_dropout.py` | **21 PASS / 0 FAIL** |
+| `python3 tools/smoke/test_p3_start_latency.py` | **7 PASS / 0 FAIL** — 24.6 s (was 80.24 s) |
+| `python3 tools/smoke/test_p4_stale_error.py` | **11 PASS / 0 FAIL** |
+| `python3 tools/smoke/test_ws.py` | **58 PASS / 0 FAIL** |
+| `python3 tools/smoke/test_h7_eof.py` | **PASS**, `restarts = 2` — the mid-watch ladder survives |
+| `BASE=… node tools/smoke/test_picker.js` | all pass |
+| `BASE=… node tools/smoke/test_h8_ended.js` | **PASS**, no console errors |
+| `BASE=… node tools/smoke/test_ad.js` | exit 0, `next_adv` chain proven |
+| `BASE=… node tools/smoke/smoke.js` (180 s) | **ERRORS (0)** |
+| `py_compile` / `node --check` / `bash -n` / `pyflakes` | all clean, 0 undefined names |
+
+`test_h7_eof.py` still reporting `restarts = 2` is the load-bearing regression
+guard for P3: the ladder was narrowed to sources that **delivered media**, and a
+finite source that plays and then ends is exactly that, so the weak-cable
+mid-watch restart the resident depends on was not traded away for the faster
+failure.
+
+**Not fixed here, and why.** The 45-60 s cold-group warm-up is a property of the
+head-end/switch, not of this code; what changed is that we no longer spend it
+three times over, and no longer step out of the group while it warms. Pre-warming
+groups in the background was considered and rejected: once the head-end starts
+transmitting, every warmed group is real bandwidth on the cable the resident
+already suspects, and with no multicast route in this sandbox it could not be
+measured — an unmeasured change to the thing most likely to cause HD dropouts is
+the one change this round should not make. The MStar middleware the original APK
+relied on (`streamMediaIp/Port = 127.0.0.1:8261`) is still absent on Windows, so
+channels whose only source was that local streamer remain unplayable here; that
+is the R36 finding and it is unchanged.

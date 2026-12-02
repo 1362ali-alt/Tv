@@ -25,6 +25,11 @@ import base64
 import hashlib
 import threading
 import subprocess
+# module level: StreamSession.__init__ purges a stale session dir on retry
+# (P4, round 46). It used to be imported locally inside the self-heal helper
+# only, so the new call site raised NameError at runtime - py_compile cannot
+# see that, tools/smoke/test_p4_stale_error.py did.
+import shutil
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -2178,9 +2183,50 @@ def find_vlc():
     return None
 
 
-def play_with_vlc(url, title=""):
+# P1 (round 46) - field report: "sometimes several VLC windows open for no
+# reason". play_with_vlc() used to Popen unconditionally with no record of the
+# process it had just started, so every caller opened ANOTHER window. The UI
+# has four independent hand-off sites and eight triggers that reach
+# showPlayerError(); the udp path there (M1-new) sits earlier in the function
+# than the once-per-channel S._vlcHanded guard and had no guard of its own, so
+# one failing multicast channel produced one VLC per trigger - proven by
+# tools/smoke/test_p1_vlc_spawn.js: 4 identical POSTs, 4 windows, one channel.
+# The dedupe lives HERE rather than only in the page: the backend is the single
+# choke point every current and future caller must pass through, and it is the
+# only place that can see whether the process it spawned is still alive.
+VLC_LOCK = threading.Lock()
+VLC_PROC = None            # the one external player this app owns
+VLC_URL = ""               # the url that player was opened with
+VLC_AT = 0.0               # when it was opened
+VLC_RESPAWN_SECS = 8.0     # repeats of the same url inside this window are no-ops
+
+
+def vlc_stop(reason=""):
+    """Close the external player WE own. Only ever touches the process this
+    backend spawned - a VLC the resident opened by hand is left alone, because
+    killing an unrelated player is worse than the duplicate this prevents."""
+    global VLC_PROC, VLC_URL, VLC_AT
+    with VLC_LOCK:
+        p, VLC_PROC, VLC_URL, VLC_AT = VLC_PROC, None, "", 0.0
+    if p is None:
+        return {"ok": False, "reason": "not_running"}
+    try:
+        if p.poll() is None:
+            p.terminate()          # TerminateProcess on Windows; SIGTERM elsewhere
+            try:
+                p.wait(timeout=4)
+            except Exception:
+                p.kill()
+        append_log("VLC stopped (%s)" % (reason or "requested"))
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "reason": str(e)}
+
+
+def play_with_vlc(url, title="", force=False):
     """Mirrors LivePlayerActivity.playWithVlc(): if VLC is missing the Android
     app toasts `vlc_player_install_tips` and keeps the internal player."""
+    global VLC_PROC, VLC_URL, VLC_AT
     vlc = find_vlc()
     if not vlc or not url:
         return {"ok": False, "installed": bool(vlc), "reason": "not_installed"}
@@ -2201,12 +2247,39 @@ def play_with_vlc(url, title=""):
         if host.split(".")[0].isdigit() and 224 <= int(host.split(".")[0]) <= 239:
             url = url.replace("://" + host, "://@" + host, 1)
     args.append(url)
-    try:
-        subprocess.Popen(args, close_fds=True,
-                         cwd=os.path.dirname(vlc) or None)
-        return {"ok": True, "installed": True, "player": vlc}
-    except Exception as e:
-        return {"ok": False, "installed": True, "reason": str(e)}
+    with VLC_LOCK:
+        now = time.time()
+        alive = VLC_PROC is not None and VLC_PROC.poll() is None
+        if alive and VLC_URL == url and not force:
+            if now - VLC_AT < VLC_RESPAWN_SECS:
+                # The same channel, the same player, still on screen. Answering
+                # ok=True keeps every caller's success path (hide the loader,
+                # toast, return) unchanged, so no UI branch has to learn that
+                # this call was a no-op.
+                return {"ok": True, "installed": True, "player": vlc,
+                        "reused": True, "reason": "already_playing"}
+            # Outside the window: VLC is up and the resident asked again on
+            # purpose, so fall through and replace it rather than add a second.
+        if alive:
+            # A different channel, or a deliberate replay: ONE window, not two.
+            try:
+                VLC_PROC.terminate()
+                VLC_PROC.wait(timeout=3)
+            except Exception:
+                try:
+                    VLC_PROC.kill()
+                except Exception:
+                    pass
+            VLC_PROC = None
+        try:
+            VLC_PROC = subprocess.Popen(args, close_fds=True,
+                                        cwd=os.path.dirname(vlc) or None)
+        except Exception as e:
+            VLC_PROC = None
+            return {"ok": False, "installed": True, "reason": str(e)}
+        VLC_URL, VLC_AT = url, now
+        append_log("VLC spawned for %s (%s)" % (url, title or "-"))
+        return {"ok": True, "installed": True, "player": vlc, "spawned": True}
 
 
 def autostart_state():
@@ -2333,6 +2406,18 @@ BAD_VIDEO_RE = re.compile(
     r"hevc|h265|mpeg2video|mpeg1video|vc1|wmv\d|msmpeg4|mpeg4|"
     r"High 10|Hi422|Hi444|4:2:2|4:4:4|"
     r"yuv422p|yuv444p|yuv420p1[02]le|yuv422p1[02]le|yuv444p1[02]le", re.I)
+# P2 (round 46): ffmpeg asks for an 8 MB UDP receive buffer and the OS may grant
+# far less - on Windows the ceiling is a system-wide limit (AFD /
+# MaxUserUdpBuff), not a per-process one, and it is granted silently. This line
+# is the difference between "the cable is weak" and "this machine cannot cushion
+# an HD burst at all": an HD feed overruns a 425 KB socket and drops packets
+# while a lower-bitrate news channel on the SAME cable plays fine - which is
+# exactly the field report ("news channels are good, HD drops out"). Parsed and
+# surfaced rather than left in the log tail, so the resident can be told which
+# of the two they are looking at.
+RCVBUF_RE = re.compile(
+    r"attempted to set receive buffer to size (\d+)"
+    r" but it only ended up set as (\d+)", re.I)
 STALL_SECS_MC = 25
 # Field 2026-11-30: on this head-end a multicast group starts flowing only
 # ~45-60 s AFTER the first IGMP join (switch/head-end group activation). The
@@ -2341,6 +2426,19 @@ STALL_SECS_MC = 25
 # at once. The FIRST join therefore gets a long grace; a session that already
 # delivered media keeps the short mid-stream leash.
 MC_FIRST_GRACE = 75
+# P2 (round 46) - field report: "the IRIB bouquet is good but the HD channels
+# drop out". The resident's own diagnosis (a weak cable) is plausible and is not
+# contradicted here; this is about what OUR code does when it happens. The
+# mid-stream leash for multicast used to be STALL_SECS_MC=25: 25 s without a new
+# segment and the watchdog killed ffmpeg, which drops the IGMP membership - and
+# on this head-end a dropped group goes COLD again, so recovering it costs
+# another ~45-60 s. A transient cable glitch was therefore turned into a
+# permanent outage by the very watchdog meant to report it. Holding the join
+# through a longer silence gives the feed the chance to resume on its own, which
+# is what a weak cable actually needs. The page still reacts at 15 s (its own
+# stall watchdog) with an honest message and the VLC option, so the resident is
+# not left staring at a frozen frame in silence while we wait.
+MC_RESUME_GRACE = 60
 
 
 def find_ffmpeg():
@@ -2585,6 +2683,14 @@ def udp_bind_url(url):
 
 MULTICAST = {"url": "", "bytes": -1, "at": 0.0, "error": "", "mode": "",
            "groups": [], "iface": "", "tried": []}
+# P3 (round 46): "ever" survives the per-probe overwrite of "bytes" and answers
+# one question the start-up path needs: does THIS machine have a working
+# multicast path at all? If it does, a silent group is most likely a COLD one
+# (this head-end warms a group ~45-60 s after the first IGMP join) and the
+# first join deserves the full grace. If nothing has ever flowed here, waiting
+# 75 s for a path that does not exist is just a slow lie, so the session fails
+# honestly after the short socket timeout instead.
+MULTICAST["ever"] = False
 # udp group urls seen in channel lists / play sessions; the per-session probe
 # joins two of them as neighbours so "THIS group is dead" can be told apart
 # from "the whole network is blind" (field 2026-11-30, GEM SPORT 2 HD).
@@ -2823,6 +2929,13 @@ def schedule_multicast_probe(chans, force=False):
         MULTICAST.update(bytes=got, at=time.time(), error=err, groups=groups,
                          mode=groups[0].get("mode") or "")
         flowed = sum(1 for g in groups if g["bytes"] > 0)
+        if flowed:
+            # P3 (round 46): a durable fact about this machine, not a result for
+            # this probe - MULTICAST["bytes"] is overwritten every time, and the
+            # start-up path needs to know whether a silent group is probably
+            # COLD (path works, head-end has not started transmitting) or
+            # probably IMPOSSIBLE (nothing has ever arrived on any group).
+            MULTICAST["ever"] = True
         append_log("MULTICAST %s bytes=%d %s | groups %d/%d flowed"
                    % (url, got, err, flowed, len(groups)))
         CONNECTION.note("multicast probe %s -> %d bytes %s (%d/%d groups)"
@@ -3074,12 +3187,22 @@ def _update_loop(info):
 
 
 STALL_SECS = 12        # alive-but-no-media for this long = stalled source
+# P4 (round 46): how long a RECORDED failure blocks a retry of the same source.
+# Long enough that a page polling a genuinely dead group cannot respawn ffmpeg
+# in a tight loop (the honest failure keeps surfacing immediately for this
+# long), short enough that a resident who zaps away and back - or who waits out
+# the 80 s playlist_for on a cold group - gets a real second attempt instead of
+# the cached one.
+ERROR_RETRY_SECS = 20
+# P5 (round 46): when THIS process started. A session dir on disk outlives the
+# process that wrote it, and that has to be detectable - see StreamSession.
+PROCESS_START = time.time()
 
 
 class StreamSession(object):
     """One ffmpeg -> HLS remux job."""
 
-    def __init__(self, key, source, protocol, mode="copy"):
+    def __init__(self, key, source, protocol, mode="copy", clean=False):
         self.key = key
         self.source = source
         # A6 (round 39): the web picker used to label a udp:// source "auto",
@@ -3100,17 +3223,108 @@ class StreamSession(object):
         # any unicast hop: give them a longer stall leash
         self.stall_secs = STALL_SECS_MC if self.is_mc else STALL_SECS
         self.dir = os.path.join(data_dir(), "hls", key)
-        os.makedirs(self.dir, exist_ok=True)
         self.playlist = os.path.join(self.dir, "index.m3u8")
+        # P5 (round 46): playlist_for() stops waiting the moment index.m3u8
+        # EXISTS, and a session dir survives the process that wrote it - so
+        # after a restart the first request for a previously watched channel was
+        # served the PREVIOUS run's playlist without waiting for ffmpeg at all.
+        # Measured, not inferred: dir 155d10c94a1de5fb held a playlist 478 s
+        # older than the serving process and answered in 0.02 s. hls.js then
+        # requests segments delete_segments removed long ago, 404s, and the page
+        # walks its error ladder - one more way a VLC window appeared "for no
+        # reason" and one more way a channel that works looked broken. Purge a
+        # dir this process did not write. The in-process cases are untouched: a
+        # watchdog live restart and the reaper's kept VOD sessions reuse the
+        # session OBJECT, so they never construct one over a dir they own.
+        inherited = False
+        try:
+            inherited = (os.path.exists(self.playlist)
+                         and os.path.getmtime(self.playlist) < PROCESS_START)
+        except Exception:
+            inherited = False
+        if clean or inherited:
+            # P4 (round 46): a retry must not inherit the failed attempt's
+            # playlist either. ffmpeg runs with -hls_flags
+            # delete_segments+append_list+independent_segments, so an index.m3u8
+            # left behind is APPENDED to: the new attempt opens on a media
+            # sequence whose early segments delete_segments already removed and
+            # the player 404s on the first fragment of a channel that is
+            # actually working now.
+            shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir, exist_ok=True)
         self.proc = None
         self.started = time.time()
         self.last_use = time.time()
+        self.error_at = None        # when `error` was first recorded (P4)
         self.error = None
         self.restarting = False
         self.restarts = 0
         self.first_media = None     # set once the playlist first appears
+        self.announced = False      # P3: the death note is written once
+        self.rcvbuf = None          # P2: {"want":N,"got":M} if the OS capped us
         self.codec = ""                    # probed: "hevc (main10)" / "h264 ..."
         self.log = collections.deque(maxlen=40)   # ffmpeg stderr tail
+
+    @property
+    def error(self):
+        return self._error
+
+    @error.setter
+    def error(self, v):
+        """P4 (round 46): stamp WHEN a failure was first recorded. A property
+        rather than a new assignment at each site because `error` is set from
+        five places (start(), _drain(), check(), playlist_for() and the
+        watchdog) and a retry rule that misses one of them silently keeps that
+        failure cached forever - which is the bug this exists to remove."""
+        prev = getattr(self, "_error", None)
+        if v and not prev:
+            self.error_at = time.time()
+        elif not v:
+            self.error_at = None
+        self._error = v
+
+    def socket_timeout_us(self):
+        """How long ffmpeg may hear NOTHING before it gives up on this join.
+
+        P3 (round 46): 20 s is right for a source that already delivered media
+        and then went quiet (fail and restart fast), and right on a machine
+        where no multicast has ever arrived. It is wrong for a FIRST join on a
+        machine that does receive multicast, because this head-end starts
+        transmitting ~45-60 s after the join: ffmpeg died at 20 s, the ladder
+        re-joined and died again - three waits, 80.24 s measured, each rejoin
+        risking to step over the moment the group went warm. Held out as a
+        method so tools/smoke/test_p2_hd_dropout.py can assert the decision for
+        every state instead of trusting a comment."""
+        first_join = self.is_mc and self.first_media is None
+        patient = first_join and bool(MULTICAST.get("ever"))
+        return int((MC_FIRST_GRACE if patient else 20) * 1000000)
+
+    def stall_grace(self):
+        """How long a session may go without NEW media before it is killed.
+
+        Three states, three leashes: a first join on multicast gets the cold-group
+        warm-up grace; a multicast session that already played gets the longer
+        resume grace (P2 - killing it drops the membership and makes the group
+        cold again); anything else keeps the short unicast leash."""
+        if self.is_mc and self.first_media is None:
+            return MC_FIRST_GRACE
+        if self.is_mc:
+            return MC_RESUME_GRACE
+        return self.stall_secs
+
+    def rcvbuf_note(self):
+        """P2: name the OS socket-buffer cap in the failure the resident sees,
+        because "no data" on a machine that was granted 425 KB of an 8 MB
+        request is a different problem from a weak cable - and only one of the
+        two is fixed by replacing the cable."""
+        if not self.rcvbuf:
+            return ""
+        want, got = self.rcvbuf.get("want", 0), self.rcvbuf.get("got", 0)
+        if not want or got >= want:
+            return ""
+        return (" | udp receive buffer capped by the OS at %d of %d bytes"
+                " (Windows MaxUserUdpBuff): HD feeds overrun it and drop"
+                % (got, want))
 
     def start(self):
         ff = find_ffmpeg()
@@ -3128,9 +3342,18 @@ class StreamSession(object):
             # exactly in the photo the resident sent (external review): the
             # probe only ran at channel-list load. Probe THIS group now, in
             # parallel with ffmpeg, so the error screen carries a real count.
-            neigh = [{"url": u} for u in MC_SEEN if u != self.source][:2]
-            schedule_multicast_probe([{"url": self.source}] + neigh,
-                                     force=True)
+            # P3 (round 46): probe only on the FIRST attempt. Every restart used
+            # to re-probe the group ffmpeg is about to join plus two neighbours
+            # - three probe passes for one channel, each up to 6 s per group
+            # (blind pass, then group-bind) of socket reads on the same NIC and
+            # the same group we are trying to receive. That is our own
+            # contribution to an HD feed dropping out on a weak cable, and the
+            # restart gains nothing from it: the first pass already told us
+            # whether this machine sees the group at all.
+            if self.restarts == 0:
+                neigh = [{"url": u} for u in MC_SEEN if u != self.source][:2]
+                schedule_multicast_probe([{"url": self.source}] + neigh,
+                                         force=True)
         args = [ff, "-hide_banner", "-loglevel", "info", "-nostats", "-y"]
         if self.protocol == "rtsp":
             # TCP-interleaved plus a 10 s socket timeout: an RTSP server that
@@ -3145,10 +3368,24 @@ class StreamSession(object):
             # totally silent group into an ffmpeg EXIT after 5 s instead of
             # an eternal block: the session dies, the watchdog names it and
             # the player overlay finally says "no data" instead of spinning.
+            # P3 (round 46): 20 s is the right leash for a source that already
+            # delivered media and then went quiet (weak cable, flaky hop - fail
+            # and restart fast), and the right short fuse on a machine where no
+            # multicast has EVER arrived. It is the wrong leash for a FIRST join
+            # on a machine that does receive multicast: this head-end starts
+            # transmitting ~45-60 s after the first IGMP join, so ffmpeg died at
+            # 20 s, the ladder re-joined, died again, re-joined - three 20 s
+            # waits, 80.24 s measured, and each rejoin risked stepping over the
+            # exact moment the group went warm (which is why "retry" and VLC
+            # then appeared to work at once). MC_FIRST_GRACE on the alive branch
+            # was written for this warm-up and could never be reached, because
+            # the socket timeout killed the process first. Hold ONE join for the
+            # grace the warm-up needs instead: the picture appears the instant
+            # the head-end starts sending, with no gap and no rejoin.
             args += ["-buffer_size", "8388608",   # HD feeds burst; 2 MB dropped
                      "-fifo_size", "1000000",
                      "-overrun_nonfatal", "1",
-                     "-timeout", "20000000"]
+                     "-timeout", str(self.socket_timeout_us())]
         # IRIB and satellite feeds carry MP2/AC3 audio and sometimes MPEG-2
         # video; Edge's MSE plays none of those from a copied TS. Video is
         # usually H.264 and stays copied (transcoding it would need a GPU
@@ -3220,6 +3457,16 @@ class StreamSession(object):
                         continue
                 if txt.startswith("frame="):
                     continue          # progress spam: keep the tail readable
+                if self.rcvbuf is None:
+                    mb = RCVBUF_RE.search(txt)
+                    if mb:
+                        want, got = int(mb.group(1)), int(mb.group(2))
+                        self.rcvbuf = {"want": want, "got": got}
+                        if got < want:
+                            CONNECTION.note(
+                                "udp receive buffer CAPPED by the OS: asked %d, "
+                                "got %d bytes - an HD feed overruns this and "
+                                "drops packets" % (want, got))
                 self.log.append(txt)
         except Exception:
             pass
@@ -3320,7 +3567,18 @@ class StreamSession(object):
             # endless spinner with nothing to explain it - exactly the field
             # complaint this watchdog exists to prevent.
             watching = time.time() - self.last_use < 60
-            if not self.restarting and self.restarts < 2 and watching:
+            # P3 (round 46): the ladder exists for a source that STOPPED
+            # mid-watch (a flaky hop, a weak cable). Applied to a source that
+            # never delivered a single byte it only pays the same failure again:
+            # on multicast, three attempts x the udp socket timeout is exactly
+            # what made a dead channel take 80.24 s to name itself (measured,
+            # tools/smoke/test_p3_start_latency.py) while MC_FIRST_GRACE=75 on
+            # the alive branch never got a chance to apply. A session with no
+            # media has already served its whole first-join grace - name the
+            # failure now and let the player's own ladder decide what next.
+            had_media = self.first_media is not None or os.path.exists(self.playlist)
+            if (not self.restarting and self.restarts < 2 and watching
+                    and had_media):
                 self.restarts += 1
                 self.restarting = True
                 threading.Thread(target=self._restart, daemon=True,
@@ -3334,13 +3592,28 @@ class StreamSession(object):
                                       "end-of-file (ffmpeg exit 0) - the "
                                       "head-end stopped sending this channel")
                     elif not os.path.exists(self.playlist):
-                        self.error = "ffmpeg exit %s %s" % (
-                            rc, " | ".join(list(self.log)[-4:]))
+                        # P2 (round 46): this is the branch a udp source that
+                        # never delivered a byte lands in, so it is exactly where
+                        # an OS-capped receive buffer has to be named - the raw
+                        # ffmpeg exit reads the same whether the cable is weak or
+                        # the socket could not cushion the feed.
+                        self.error = "ffmpeg exit %s %s%s" % (
+                            rc, " | ".join(list(self.log)[-4:]),
+                            self.rcvbuf_note())
                     else:
                         self.error = ("ffmpeg exited %s after playing: the "
-                                      "source stopped mid-watch" % rc)
-                CONNECTION.note("stream %s: dead (exit %s) - %s"
-                                % (self.key, rc, self.error or "no restart left"))
+                                      "source stopped mid-watch%s"
+                                      % (rc, self.rcvbuf_note()))
+                # P3 (round 46): this ran on EVERY 5 s maintenance tick for as
+                # long as the session stayed "watched", so one dead channel
+                # wrote the same line to the connection log and to stdout
+                # forever - minutes of identical notes were captured while
+                # measuring the start-up latency below. Announce once.
+                if not self.announced:
+                    self.announced = True
+                    CONNECTION.note("stream %s: dead (exit %s) - %s"
+                                    % (self.key, rc,
+                                       self.error or "no restart left"))
         elif self.alive():
             # field 2026-11-30: a cold multicast group on this head-end can
             # take ~45-60 s after the FIRST join before it flows; the 25 s
@@ -3351,9 +3624,16 @@ class StreamSession(object):
             # mid-stream leash.
             if self.first_media is None and os.path.exists(self.playlist):
                 self.first_media = time.time()
-            grace = (MC_FIRST_GRACE
-                     if (self.is_mc and self.first_media is None)
-                     else self.stall_secs)
+                if self.is_mc:
+                    # P3 (round 46): a SECOND, independent source of truth for
+                    # "this machine does receive multicast". The channel-list
+                    # probe only ever visits three groups, so three cold or dead
+                    # ones could otherwise leave MULTICAST["ever"] false and
+                    # withhold the patient first join from every later channel -
+                    # the exact machine that most needs it. Media actually
+                    # arriving beats any probe.
+                    MULTICAST["ever"] = True
+            grace = self.stall_grace()
             # dead-group early fail: the parallel probe joins THIS group plus
             # neighbours; 0 B here while neighbours flow means the head-end
             # simply is not transmitting it - say so in ~10 s instead of
@@ -3386,8 +3666,8 @@ class StreamSession(object):
                 idle_for = time.time() - (newest or self.started)
                 if idle_for > grace and not self.restarting:
                     self.error = ("no-data: source delivered nothing for %d s "
-                                  "(stalled ffmpeg killed by watchdog)"
-                                  % int(idle_for))
+                                  "(stalled ffmpeg killed by watchdog)%s"
+                                  % (int(idle_for), self.rcvbuf_note()))
                     CONNECTION.note("stream watchdog: %s stalled %ds - killing"
                                     % (self.key, int(idle_for)))
                     self.stop()
@@ -3397,6 +3677,15 @@ class StreamSession(object):
         self.proc = None
         self.restarting = False
         self.error = None
+        # P2 (round 46): for multicast this IS a fresh join - the kill that got
+        # us here dropped the IGMP membership, so the group may well be cold
+        # again. Leaving first_media set made the rejoin take the 20 s socket
+        # timeout and the 25 s leash of an already-warm source, which is how a
+        # recoverable dropout became three fast failures and a dead channel.
+        # `had_media` in check() still sees the playlist on disk, so the restart
+        # ladder itself is unaffected.
+        if self.is_mc:
+            self.first_media = None
         self.started = time.time()
         self.start()
 
@@ -3446,13 +3735,37 @@ class StreamEngine(object):
                     self.sessions.pop(self.key_for(source, "copy"), None)
             s = self.sessions.get(key)
             live = protocol in ("rtsp", "udp")
-            if s is None or (live and not s.alive() and s.error is None
-                             and not s.restarting):
+            # P4 (round 46) - field report: "some channels still do not run".
+            # The replacement test required `s.error is None`, so a session that
+            # had recorded ANY error was cached for the rest of the process: the
+            # same source answered the same HTTP 500 forever and the only way
+            # back was restarting the app. On this head-end that is not a corner
+            # case. A channel selected during the 45-60 s cold-group warm-up
+            # records no-data; an HD feed that glitches on a weak cable records
+            # a stall; both stayed dead afterwards even once the group flowed.
+            # It also feeds P1: a permanently-500 channel drives the page's
+            # error ladder on every attempt, which is what kept asking for VLC.
+            # Verified by tools/smoke/test_p4_stale_error.py.
+            stale = (s is not None and not s.alive() and s.error is not None
+                     and s.error_at is not None
+                     and (time.time() - s.error_at) > ERROR_RETRY_SECS)
+            if (s is None or stale
+                    or (live and not s.alive() and s.error is None
+                        and not s.restarting)):
+                # the age of the failure being replaced, taken BEFORE the
+                # reassignment: the new session has no error_at of its own.
+                aged = (time.time() - s.error_at) if stale else 0.0
                 if s is not None:
                     s.restarting = True
                     s.stop()
-                s = StreamSession(key, source, protocol, mode)
+                # clean=stale ONLY: the live watchdog restart keeps its playlist
+                # continuity (hls.js would stall on a media-sequence reset), the
+                # retry after a recorded failure must start from an empty dir.
+                s = StreamSession(key, source, protocol, mode, clean=stale)
                 self.sessions[key] = s
+                if stale:
+                    append_log("STREAM retry %s: stale failure replaced after "
+                               "%.0fs" % (source, aged))
                 if not s.start():
                     return s
             s.last_use = time.time()
@@ -3482,7 +3795,8 @@ class StreamEngine(object):
                            % (rc, " | ".join(list(s.log)[-3:]) or "no output"))
             else:
                 s.error = ("no-data: nothing arrived from the source in %d s "
-                           "(ffmpeg still waiting on it)" % (waits // 4))
+                           "(ffmpeg still waiting on it)%s"
+                           % (waits // 4, s.rcvbuf_note()))
         return s
 
     def maintain(self):
@@ -3505,6 +3819,7 @@ class StreamEngine(object):
                 "age": int(time.time() - s.started),
                 "codec": s.codec, "restarts": s.restarts,
                 "mode": s.mode, "escalated": s.escalated,
+                "rcvbuf": s.rcvbuf,
                 "log": list(s.log)[-6:],
             } for s in self.sessions.values()]
 
@@ -4133,6 +4448,11 @@ class Handler(BaseHTTPRequestHandler):
                 _sec("settings",
                      lambda: {k: v for k, v in SETTINGS.d.items()
                               if k != "password"}, {})
+                # P4 (round 46): how long a recorded stream failure blocks a
+                # retry of the same source. Published so the diagnose overlay
+                # and tools/smoke/test_p4_stale_error.py follow the shipped
+                # constant instead of hardcoding a number that can drift.
+                _sec("error_retry_secs", lambda: int(ERROR_RETRY_SECS), 20)
                 _sec("server", lambda: {
                     "address": SETTINGS.address(),
                     # A1 (round 39): report what the head-end ORDERED in
@@ -4439,7 +4759,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": str(e)})
         if u.path == "/api/external_player":
             return self._json(play_with_vlc(data.get("url") or "",
-                                            data.get("title") or ""))
+                                            data.get("title") or "",
+                                            force=bool(data.get("force"))))
+        # P1 (round 46): the page must be able to close the player it handed
+        # the stream to. Without this, handing a channel to VLC and then zapping
+        # to one that plays internally left VLC running behind the new channel.
+        if u.path == "/api/external_player_stop":
+            return self._json(vlc_stop(str(data.get("reason") or "")))
         if u.path == "/api/autostart":
             return self._json(set_autostart(bool(data.get("enabled"))))
         if u.path == "/api/post":

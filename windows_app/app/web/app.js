@@ -2071,6 +2071,15 @@ async function playItem(item, opts) {
   if (!(opts && opts.keepRetry)) {
     S.playerCtx.mcRetried = false; S.playerCtx.falls = 0;
     S.playerCtx.endRetried = false;
+    /* P1 (round 46): the once-per-channel VLC guard used to be set and never
+       cleared, so a channel handed to VLC once could never be recovered again
+       for the rest of the session even after the resident closed that window.
+       Clear it on a fresh, user-initiated play - the same lifetime H8's
+       endRetried has - so it suppresses the repeats WITHIN one attempt and
+       nothing more. Automatic recovery keeps opts.keepRetry and inherits it. */
+    if (S._vlcHanded) {
+      try { delete S._vlcHanded[String((item || {}).id ?? "")]; } catch (e) {}
+    }
   }
   /* A4 (round 39): ask the backend for the CURRENT protocol and multicast
      liveness right now. /api/config is fetched at boot, and the multicast
@@ -2136,12 +2145,13 @@ async function playItem(item, opts) {
   if (S.playerCtx.kind === "live" && S.vlc && src) {
     /* LivePlayerActivity.playWithVlc(): once the external player takes the
        stream it IS the player - the internal one must not race it. */
-    let handed = false;
-    try {
-      const r = await apiPost("/api/external_player", { url: src, title: item.name || "" });
-      handed = !!(r && r.ok);
-    } catch (e) { handed = false; }
-    if (handed) {
+    /* P1 (round 46): through the shared funnel like every other hand-off, and
+       FORCED - this is the setting-driven up-front hand-off the APK performs
+       on every live selection, not a recovery, so the once-per-channel guard
+       must not swallow a deliberate re-select of the same channel. The backend
+       replaces the previous window instead of adding one. */
+    const r = await vlcHandoff(src, item.name || "", true);
+    if (r && r.ok) {
       $("#player-loading").style.display = "none"; stopLoadAnim();
       toast(t("external_player_on", "پخش به پخش‌کنندهٔ خارجی سپرده شد") + " (VLC)");
       return;
@@ -2197,6 +2207,11 @@ async function playItem(item, opts) {
     healFfmpeg(item);
     return;
   }
+  /* P1 (round 46): from here the INTERNAL player owns the stream. If a previous
+     channel was handed to VLC that window is still open and still audible
+     behind this one - close it. Reached only when no hand-off happened, because
+     both hand-off paths return before this point. */
+  stopExternalPlayer("internal playback");
   const retryBtn = $("#player-retry");
   if (retryBtn) retryBtn.onclick = () => {
     $("#player-error").hidden = true;
@@ -2208,7 +2223,9 @@ async function playItem(item, opts) {
   const vlcBtn = $("#player-vlc");
   if (vlcBtn) {
     vlcBtn.hidden = !S.config.vlc_installed;
-    vlcBtn.onclick = () => handToVlc();
+    /* P1: a deliberate press - force past the once-per-channel guard, which
+       exists to stop the AUTOMATIC paths repeating themselves. */
+    vlcBtn.onclick = () => handToVlc(true);
   }
   try {
     if (useHls) {
@@ -2347,15 +2364,17 @@ async function showPlayerError(extra, opts) {
     /* gate on vlc_INSTALLED, not on the use_vlc_paly_live_prg setting: this
        is a recovery path (MSE already died), like the per-channel hand-off
        below - the setting only governs the up-front hand-off in playItem. */
-    let handed = false;
-    try {
-      const r = await apiPost("/api/external_player",
-        { url: S.playerCtx.origSrc, title: (nm(S.playerCtx.item) || "") });
-      handed = !!(r && r.ok);
-    } catch (e) { handed = false; }
-    if (handed) {
+    /* P1 (round 46): this path had NO once-per-channel guard and it runs
+       BEFORE the guarded one below, so every one of the eight triggers that
+       reaches showPlayerError() opened one more VLC window for the same
+       channel - four identical spawns measured in test_p1_vlc_spawn.js. Route
+       it through the shared funnel: the guard now applies here too, and the
+       internal player is torn down on success so no further trigger can fire
+       from a stream VLC already owns. */
+    const r = await vlcHandoff(S.playerCtx.origSrc, nm(S.playerCtx.item) || "");
+    if (r && (r.ok || r.skipped)) {
       $("#player-loading").style.display = "none"; stopLoadAnim();
-      toast(t("external_player_on",
+      if (r.ok) toast(t("external_player_on",
         "پخش به پخش‌کنندهٔ خارجی سپرده شد") + " (VLC)");
       return;
     }
@@ -2543,11 +2562,11 @@ async function showPlayerError(extra, opts) {
   const stall = !!(opts && opts.stall);
   /* 2026-11-28 field: one handoff per SESSION left every later channel
      stranded on a dead in-app path (and the session's single handoff had
-     died on the VLC flag bug). Hand off once per CHANNEL instead. */
-  const chKey = String(((S.playerCtx || {}).item || {}).id ?? "");
-  S._vlcHanded = S._vlcHanded || {};
-  if ((hevc || decodeFail || stall) && S.config.vlc_installed && !S._vlcHanded[chKey]) {
-    S._vlcHanded[chKey] = true;
+     died on the VLC flag bug). Hand off once per CHANNEL instead.
+     P1 (round 46): the bookkeeping moved into the shared funnel. Setting the
+     guard here BEFORE calling it would make the funnel see its own guard and
+     skip the request - this path would never hand off again, silently. */
+  if ((hevc || decodeFail || stall) && S.config.vlc_installed) {
     handToVlc();
   }
   try {
@@ -2579,14 +2598,60 @@ async function runUpdate() {
   apiPost("/api/update/apply", {}).catch(() => {});
 }
 
-function handToVlc() {
-  const src = (S.playerCtx || {}).origSrc;
-  if (!src) return;
-  apiPost("/api/external_player", { url: src, title: (S.playerCtx.item && S.playerCtx.item.name) || "" })
+/* P1 (round 46) - the ONE funnel every VLC hand-off goes through.
+   Field report: "sometimes several VLC windows open for no reason". Four call
+   sites POST /api/external_player and eight triggers reach showPlayerError();
+   the udp recovery path in there sat EARLIER than the once-per-channel guard
+   and had no guard of its own, so a failing multicast channel opened one VLC
+   per trigger - measured, not guessed: tools/smoke/test_p1_vlc_spawn.js got
+   four identical spawns for one channel. Two things are fixed here instead of
+   at each of the four sites:
+     - the internal player is torn down once VLC holds the stream, so it can no
+       longer keep failing and keep asking (the actual source of the repeats);
+     - the once-per-channel guard is now shared by every AUTOMATIC path, so the
+       overlapping recovery routes stop overlapping (HANDOFF open question #6).
+   The backend refuses duplicates as well (play_with_vlc dedupes); this stops
+   the page from asking at all. force=true is for a deliberate press - the
+   error-panel button and the post-install retry - and must always get through.
+   Returns null (not installed / refused) or {skipped:true} (guard) or the ok
+   result, so callers never toast "install VLC" for a request they never made. */
+function vlcHandoff(url, title, force) {
+  const src = url || (S.playerCtx || {}).origSrc;
+  if (!src) return Promise.resolve(null);
+  S._vlcHanded = S._vlcHanded || {};
+  const key = String((((S.playerCtx || {}).item) || {}).id ?? "");
+  if (!force && key && S._vlcHanded[key]) return Promise.resolve({ skipped: true });
+  return apiPost("/api/external_player",
+                 { url: src, title: title || "", force: !!force })
     .then(r => {
-      if (r && r.ok) toast(t("external_player_on", "پخش به پخش‌کنندهٔ خارجی سپرده شد") + " (VLC)");
-      else toast(t("vlc_player_install_tips", "پخش‌کننده VLC شناسایی نشد. لطفاً ابتدا آن را نصب کنید!"));
-    }).catch(() => {});
+      if (!(r && r.ok)) return null;
+      if (key) S._vlcHanded[key] = true;
+      /* VLC IS the player now: disarm the watchdogs and the media element so
+         nothing can fail again on a stream nobody is watching any more. */
+      clearTimeout(S._playW); clearTimeout(S._stallW);
+      try { if (S.hls) { S.hls.destroy(); S.hls = null; } } catch (e) {}
+      try {
+        const v = $("#video");
+        if (v) {
+          v.onended = null; v.onerror = null;
+          v.pause(); v.removeAttribute("src"); v.load();
+        }
+      } catch (e) {}
+      return r;
+    }).catch(() => null);
+}
+
+function handToVlc(force) {
+  return vlcHandoff((S.playerCtx || {}).origSrc,
+                    ((S.playerCtx || {}).item || {}).name || "", force)
+    .then(r => {
+      if (r && r.ok) {
+        toast(t("external_player_on", "پخش به پخش‌کنندهٔ خارجی سپرده شد") + " (VLC)");
+      } else if (!(r && r.skipped)) {
+        toast(t("vlc_player_install_tips", "پخش‌کننده VLC شناسایی نشد. لطفاً ابتدا آن را نصب کنید!"));
+      }
+      return r;
+    });
 }
 
 /* Same background pattern as healFfmpeg: unpack portable VLC under tools\vlc
@@ -2608,7 +2673,7 @@ function healVlc(item) {
       S.vlc = true;
       S.vlcTried = false;
       toast(t("vlc_ready", "VLC آماده شد؛ پخش به آن سپرده می‌شود."));
-      handToVlc();
+      handToVlc(true);   // P1: the resident just installed VLC on purpose
     } else if (tries >= 150) {
       clearInterval(poll);
       if (instBtn) instBtn.disabled = false;
@@ -2637,6 +2702,16 @@ function healFfmpeg(item) {
   }, 4000);
 }
 
+/* P1 (round 46): closes the external player the BACKEND spawned for us. It
+   never touches a VLC the resident opened by hand, and it is fire-and-forget -
+   a stop that fails must not block the channel that is starting. */
+function stopExternalPlayer(reason) {
+  try {
+    const p = apiPost("/api/external_player_stop", { reason: reason || "" });
+    if (p && p.catch) p.catch(() => {});
+  } catch (e) {}
+}
+
 function stopVideo(hideScreen) {
   reportPlaying("");                    // UpdateClient?name= is empty again
   /* Leaving the player must disarm the watchdogs: a _playW/_stallW that
@@ -2646,7 +2721,14 @@ function stopVideo(hideScreen) {
   const video = $("#video");
   try { if (S.hls) { S.hls.destroy(); S.hls = null; } } catch (e) {}
   try { video.pause(); video.removeAttribute("src"); video.load(); } catch (e) {}
-  if (hideScreen !== false) { /* caller switches screen */ }
+  if (hideScreen !== false) {
+    /* caller switches screen.
+       P1 (round 46): leaving the player must also close the external player we
+       own, otherwise a channel handed to VLC kept playing (and kept its audio)
+       while the resident was back in the menus. hideScreen===false is playItem
+       re-arming itself, which must NOT close a hand-off made moments earlier. */
+    stopExternalPlayer("left player");
+  }
 }
 function pollEpg(item) {
   clearInterval(S._epgT);
