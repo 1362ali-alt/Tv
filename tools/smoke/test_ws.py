@@ -27,8 +27,33 @@ import sys
 import threading
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BACKEND = os.path.join(ROOT, "windows_app", "app", "iptv_backend.py")
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _find(rels):
+    """Locate a file in BOTH layouts this harness ships in:
+         repository      tools/smoke/      -> ../../windows_app/app/<rel>
+         source bundle   PARDIK-SOURCE/smoke/ -> ../app/<rel>
+    Walking up and trying each shape keeps the bundle's own TESTING.txt honest
+    - a reviewer who unzips the bundle must be able to run these unchanged."""
+    tried = []
+    d = HERE
+    for _ in range(5):
+        for rel in rels:
+            c = os.path.join(d, *rel)
+            tried.append(c)
+            if os.path.isfile(c):
+                return c
+        nd = os.path.dirname(d)
+        if nd == d:
+            break
+        d = nd
+    raise SystemExit("cannot find %s; looked in:\n  %s"
+                     % (rels[0][-1], "\n  ".join(tried)))
+
+
+BACKEND = _find([("windows_app", "app", "iptv_backend.py"),
+                 ("app", "iptv_backend.py")])
 
 PASS = FAIL = 0
 FAILED = []

@@ -34,6 +34,54 @@ if [ "$MODE" = "source" ]; then
     cp analysis/REVERSE_ENGINEERING_REPORT.md "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
     cp analysis/HANDOFF_REPORT.md "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
     cp tools/build_package.sh tools/fetch_portable_deps.sh "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
+    # G13 (round 43): this bundle is the "whole program source, for review", but
+    # it omitted the two artifacts that actually evidence the review - the
+    # defect register and the test harness that pins each fix. Without them a
+    # reviewer sees the code but cannot check any claim made about it. The mock
+    # head-end is included too, since the tests need it. node_modules is not
+    # (it is regenerable from package.json and would dwarf the source).
+    cp analysis/DEFECTS_R39.md "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
+    cp tools/mock_iptv_server.py tools/mock_img.png \
+       tools/extract_headend.py "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
+    mkdir -p "$STAGE/PARDIK-SOURCE/smoke"
+    cp tools/smoke/test_ws.py tools/smoke/test_picker.js tools/smoke/smoke.js \
+       tools/smoke/package.json tools/smoke/package-lock.json \
+       "$STAGE/PARDIK-SOURCE/smoke/" 2>/dev/null || true
+    cat > "$STAGE/PARDIK-SOURCE/TESTING.txt" <<'TEOF'
+How to reproduce the verification of this build
+-----------------------------------------------
+No head-end, no ffmpeg and no Windows are needed for the unit/wire tests.
+
+1. Protocol and playback-source logic (no server at all):
+       cd smoke && node test_picker.js
+   35 assertions: source ordering for all 10 protocol modes, a 504-combination
+   sweep proving no "auto" label survives, the VOD field mapping, and the
+   multi-episode chooser.
+
+2. Remote-control WebSockets (no server at all):
+       python3 smoke/test_ws.py
+   58 assertions in three layers: bean-schema decoding, a real TCP socket
+   (handshake, acks, PONG opcode, event queue) and a deterministic regression
+   for the handshake over-read.
+
+3. Full UI smoke test against a running backend:
+       python3 mock_iptv_server.py &        # mock head-end on :8030
+       IPTV_PORT=8799 IPTV_SERVER_IP=127.0.0.1 IPTV_SERVER_PORT=8030 \
+         python3 app/iptv_backend.py &
+       cd smoke && npm ci && BASE=http://127.0.0.1:8799 node smoke.js
+   Six errors are expected on a machine without ffmpeg.exe; they are
+   environmental and identical before and after every change in this build.
+
+4. Injecting a head-end control message by hand:
+       curl "http://127.0.0.1:8030/mock/ws?kind=prg&type=1&value=9"
+       curl "http://127.0.0.1:8799/api/ws/events"
+   The first simulates "force channel 9"; the second must show it decoded to
+   channel_number 8 (the APK is 1-based, the player 0-based).
+
+DEFECTS_R39.md is the register: every item cites the decompiled class and line
+it came from and the file:line it was fixed in, including the ones that were
+investigated and rejected as non-defects.
+TEOF
     find "$STAGE" -name "__pycache__" -type d -exec rm -rf {} +
     cd "$STAGE"
     zip -qr "/home/user/Tv/$OUT" PARDIK-SOURCE

@@ -489,3 +489,29 @@ deterministic G11 regression. `tools/smoke/test_picker.js` still passes
 - `type=15` wifi-background screen and the StyleThree `musicCategoryId` music
   variant are absent from our UI by design (round 41: no visual parity
   required); the backend can now express both if they are ever added.
+
+### G13 — the source bundle shipped no evidence, and its tests could not run
+Two defects in the delivery itself, found by unzipping the artifact and
+following its own instructions:
+
+1. `MODE=source` in `tools/build_package.sh` is documented as "the whole
+   program source, for review", but it copied only two build scripts from
+   `tools/`. It omitted `analysis/DEFECTS_R39.md` (the register every fix cites)
+   and the whole test harness, so a reviewer received code with no way to check
+   a single claim made about it. **Fix:** the bundle now carries
+   `DEFECTS_R39.md`, `mock_iptv_server.py`, `extract_headend.py`, `mock_img.png`,
+   `smoke/{test_ws.py,test_picker.js,smoke.js,package.json,package-lock.json}`
+   and a new `TESTING.txt` giving the exact commands. `node_modules` is
+   deliberately excluded — it is regenerable from `package.json` and would dwarf
+   the source. 525 → 536 entries, +65 KB.
+
+2. Shipping them exposed a second defect: **both harnesses hardcoded the
+   repository layout.** `test_ws.py` walked up three levels to
+   `windows_app/app/iptv_backend.py` and `test_picker.js` did the same for
+   `app/web/app.js`; inside the flat bundle (`PARDIK-SOURCE/smoke/` →
+   `../app/`) both died — `FileNotFoundError` and an unread `app.js`. The first
+   bundle built with the new files therefore shipped tests that could not run,
+   which is worse than not shipping them. **Fix:** each harness now walks up
+   from its own directory trying `windows_app/app/…` and `app/…` at every level,
+   so one copy works in both layouts. Verified by extracting the bundle to a
+   clean directory and running both: 35 and 58 assertions, 0 failures.

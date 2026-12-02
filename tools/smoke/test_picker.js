@@ -8,7 +8,26 @@
 const fs = require("fs");
 const path = require("path");
 
-const APP = path.join(__dirname, "..", "..", "windows_app", "app", "web", "app.js");
+/* Locate app.js in BOTH layouts this harness ships in: the repository
+   (tools/smoke/ -> ../../windows_app/app/web/) and the flat source bundle
+   (PARDIK-SOURCE/smoke/ -> ../app/web/), so an unzipped bundle is testable. */
+function findAppJs() {
+  const shapes = [["windows_app", "app", "web", "app.js"], ["app", "web", "app.js"]];
+  const tried = [];
+  let d = __dirname;
+  for (let i = 0; i < 5; i++) {
+    for (const s of shapes) {
+      const c = path.join(d, ...s);
+      tried.push(c);
+      if (fs.existsSync(c)) return c;
+    }
+    const nd = path.dirname(d);
+    if (nd === d) break;
+    d = nd;
+  }
+  throw new Error("cannot find app.js; looked in:\n  " + tried.join("\n  "));
+}
+const APP = findAppJs();
 const src = fs.readFileSync(APP, "utf8");
 
 function lift(name) {
