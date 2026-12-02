@@ -202,10 +202,26 @@ def main():
     r = mod.play_with_vlc("", "empty")
     check("an empty url never spawns", r.get("ok") is False and len(spy.argv) == n + 1, r)
     mod.find_vlc = lambda: None
-    r = mod.play_with_vlc(A, "no vlc")
-    check("a missing VLC reports not_installed without spawning",
-          r.get("ok") is False and r.get("reason") == "not_installed"
-          and r.get("installed") is False, r)
+    # Round 47: a missing VLC now also starts the self-heal, so ensure_vlc() is
+    # spied here - the real one would begin downloading a 121 MB portable VLC in
+    # the middle of a unit test whenever IPTV_VLC_FETCH is not 0.
+    seen = []
+    real_ensure = mod.ensure_vlc
+    mod.ensure_vlc = lambda reason="": (seen.append(reason), {"running": True})[1]
+    try:
+        r = mod.play_with_vlc(A, "no vlc")
+        check("a missing VLC reports not_installed without spawning",
+              r.get("ok") is False and r.get("reason") == "not_installed"
+              and r.get("installed") is False, r)
+        check("a missing VLC starts the self-heal and reports its state",
+              len(seen) == 1 and (r.get("vlc_fetch") or {}).get("running") is True,
+              "seen=%r r=%r" % (seen, r))
+        del seen[:]
+        r = mod.play_with_vlc("", "empty url, no vlc")
+        check("an empty url does not trigger a 121 MB download",
+              r.get("ok") is False and not seen and "vlc_fetch" not in r, r)
+    finally:
+        mod.ensure_vlc = real_ensure
 
     print("\n%s" % ("=" * 62))
     print("PASS %d   FAIL %d" % (PASS, FAIL))

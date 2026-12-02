@@ -2229,7 +2229,19 @@ def play_with_vlc(url, title="", force=False):
     global VLC_PROC, VLC_URL, VLC_AT
     vlc = find_vlc()
     if not vlc or not url:
-        return {"ok": False, "installed": bool(vlc), "reason": "not_installed"}
+        r = {"ok": False, "installed": bool(vlc), "reason": "not_installed"}
+        if not vlc and url:
+            # Round 47 (slim builds): being asked to hand a stream to VLC is
+            # itself the consent to go and get one. Without this the answer was
+            # a bare not_installed and nothing started, so a build that ships no
+            # tools\vlc stayed that way until the resident happened on the
+            # decode-failure panel's install button. ensure_vlc() is idempotent,
+            # a no-op when any VLC is already discoverable or when
+            # IPTV_VLC_FETCH=0, and its state comes back so the page can show a
+            # download in progress instead of a dead end. An empty url must not
+            # trigger a 121 MB download, hence the `and url`.
+            r["vlc_fetch"] = ensure_vlc("external player asked")
+        return r
     # 2026-11-28 field: --no-autoupdate made VLC 3.0 exit with "could not
     # start / invalid options or no plugins" - every fallback died with it.
     # The update nag stays; a working player beats a quiet one.

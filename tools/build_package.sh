@@ -4,6 +4,19 @@
 # Default build is Pardik's residential IPTV client for the Ronika Palace
 # complex in Kahak (MODE=residential). MODE=hotel builds the same code with the
 # hospitality platform switched on - only mode.txt and the file name differ.
+#
+# MODE=portable is the self-contained bundle (python + ffmpeg + VLC, ~221 MB
+# unpacked). MODE=slim (round 47) is the same build minus tools/vlc: VLC alone
+# is 121 MB of that 221 MB, and the app does not require a bundled copy -
+# find_vlc() also searches %ProgramFiles%, %ProgramFiles(x86)% and
+# %LOCALAPPDATA%, and ensure_vlc() downloads and unpacks the pinned portable
+# 3.0.21 on demand. python and ffmpeg still ship, so this is NOT MODE=lite,
+# which shipped no runtime at all and failed in the field.
+# Read README-SLIM-FA.md inside the bundle before choosing it: if the LAN has no
+# internet AND the box has no installed VLC, the VLC fallback is unavailable,
+# and launch.ps1 records a 2026-11-23 field proof that the bundled VLC played a
+# live channel while python/ffmpeg received 0 bytes, because Windows had granted
+# VLC a firewall allowance it never granted our executables.
 set -e
 cd "$(dirname "$0")/.."
 VER="2.7.2.06"
@@ -14,8 +27,9 @@ case "$MODE" in
   hotel)       OUT="dist/PARDIK-SMART-IPTV-Win10-x64-${VER}-${COMMIT}.zip" ;;
   portable)    OUT="dist/PARDIK-IPTV-PORTABLE-${VER}-${COMMIT}.zip" ;;
   lite)        OUT="dist/PARDIK-IPTV-PORTABLE-LITE-${VER}-${COMMIT}.zip" ;;
+  slim)        OUT="dist/PARDIK-IPTV-SLIM-${VER}-${COMMIT}.zip" ;;
   source)      OUT="dist/PARDIK-SOURCE-${COMMIT}.zip" ;;
-  *) echo "unknown MODE=$MODE (residential|hotel|portable|lite|source)" >&2; exit 1 ;;
+  *) echo "unknown MODE=$MODE (residential|hotel|portable|slim|lite|source)" >&2; exit 1 ;;
 esac
 if [ "$MODE" = "source" ]; then
     # the whole program source, for review: app, assets, installer, docs
@@ -136,26 +150,102 @@ cp windows_app/PARDIK-SMART-IPTV.bat windows_app/PARDIK-SMART-IPTV-silent.vbs \
 COMMIT=$(git -C /home/user/Tv rev-parse --short HEAD 2>/dev/null || echo unknown)
 printf '{"commit": "%s", "date": "%s"}\n' "$COMMIT" "$(date -u +%Y%m%d-%H%M)" \
   > "$STAGE/PARDIK-SMART-IPTV/build_info.json"
-if [ "$MODE" = "portable" ] || [ "$MODE" = "lite" ]; then
+if [ "$MODE" = "portable" ] || [ "$MODE" = "slim" ] || [ "$MODE" = "lite" ]; then
     # everything stays inside the folder: data_dir() sees portable.flag
     printf 'portable\r\n' > "$STAGE/PARDIK-SMART-IPTV/portable.flag"
     cp windows_app/PORTABLE.bat "$STAGE/PARDIK-SMART-IPTV/PORTABLE.bat"
     cp windows_app/STOP.bat "$STAGE/PARDIK-SMART-IPTV/STOP.bat"
     cp windows_app/README-PORTABLE-FA.md "$STAGE/PARDIK-SMART-IPTV/README-PORTABLE-FA.md"
-    if [ "$MODE" = "portable" ]; then
+    if [ "$MODE" = "portable" ] || [ "$MODE" = "slim" ]; then
         # FULL bundle: python + ffmpeg + vlc ship INSIDE the zip, so the target
         # machine needs no internet, no installer, no preinstalled anything.
         # tools/fetch_portable_deps.sh populates vendor/ before this runs.
-        if [ ! -f vendor/python/python.exe ] || [ ! -f vendor/ffmpeg.exe ] \
-           || [ ! -f vendor/vlc/vlc.exe ]; then
+        # slim needs python + ffmpeg; only the full bundle also needs VLC
+        if [ ! -f vendor/python/python.exe ] || [ ! -f vendor/ffmpeg.exe ]; then
+            bash tools/fetch_portable_deps.sh
+        fi
+        if [ "$MODE" = "portable" ] && [ ! -f vendor/vlc/vlc.exe ]; then
             bash tools/fetch_portable_deps.sh
         fi
         mkdir -p "$STAGE/PARDIK-SMART-IPTV/runtime"
         cp -r vendor/python "$STAGE/PARDIK-SMART-IPTV/runtime/python"
         cp vendor/ffmpeg.exe "$STAGE/PARDIK-SMART-IPTV/tools/ffmpeg.exe"
-        cp -r vendor/vlc "$STAGE/PARDIK-SMART-IPTV/tools/vlc"
+        if [ "$MODE" = "portable" ]; then
+            cp -r vendor/vlc "$STAGE/PARDIK-SMART-IPTV/tools/vlc"
+        fi
         if [ -f vendor/PROVENANCE.txt ]; then
             cp vendor/PROVENANCE.txt "$STAGE/PARDIK-SMART-IPTV/PROVENANCE.txt"
+        fi
+        if [ "$MODE" = "slim" ]; then
+            printf 'slim\r\n' > "$STAGE/PARDIK-SMART-IPTV/slim.flag"
+            # The shared launcher's banner promises a bundled VLC and "no
+            # internet is needed at any point"; in this flavour both halves are
+            # false, so rewrite the whole three-line sentence in the STAGED copy
+            # only - windows_app/PORTABLE.bat itself is not touched. A line-wise
+            # sed was tried first and left the sentence still claiming that no
+            # internet is needed, which is exactly the promise a slim build must
+            # not make: the VLC self-heal downloads ~121 MB once.
+            python3 - "$STAGE/PARDIK-SMART-IPTV/PORTABLE.bat" <<'PEOF'
+import sys
+p = sys.argv[1]
+s = open(p, "rb").read().decode("utf-8", "replace")
+old = ("rem  no shortcuts, no copies into the user profile. Python,\r\n"
+       "rem  FFmpeg and VLC are ALL bundled inside - nothing downloads,\r\n"
+       "rem  nothing installs, no internet is needed at any point.\r\n")
+new = ("rem  no shortcuts, no copies into the user profile. Python and\r\n"
+       "rem  FFmpeg are bundled inside. VLC is NOT - this is the SLIM build:\r\n"
+       "rem  VLC runs from a Windows install if there is one, otherwise it is\r\n"
+       "rem  fetched once on demand. See README-SLIM-FA.md before deploying.\r\n")
+if s.count(old) == 1:
+    open(p, "wb").write(s.replace(old, new).encode("utf-8"))
+    print("PORTABLE.bat banner rewritten for the slim build")
+else:
+    print("WARNING: the portable banner text has drifted (count=%d); the slim "
+          "banner was NOT rewritten - fix the anchor in build_package.sh"
+          % s.count(old))
+PEOF
+            cat > "$STAGE/PARDIK-SMART-IPTV/README-SLIM-FA.md" <<'SEOF'
+# بستهٔ SLIM — چه چیزی حذف شده و چه انتظاری داشته باشید
+
+این بسته همان برنامه است با **یک تفاوت**: پوشهٔ `tools\vlc` داخل آن نیست.
+
+## چرا
+از ۲۲۱ مگابایت بستهٔ کامل، **۱۲۱ مگابایت فقط VLC است** (۳۳۹ فایل) و
+۶۵ مگابایت `ffmpeg.exe`. یعنی ۸۴٪ بسته دو باینری شخص ثالث است و کل کد خود
+برنامه ۱.۱۴ مگابایت. `python` و `ffmpeg` در این بسته **همچنان هستند**، چون
+بدون آن‌ها برنامه یا اصلاً بالا نمی‌آید یا کانال RTSP/UDP پخش نمی‌شود.
+تفاوت این بسته با `LITE` (که در میدان شکست خورد) دقیقاً همین است: LITE هیچ
+runtime نمی‌فرستاد و فرض می‌کرد روی دستگاه هست.
+
+## VLC از کجا می‌آید
+۱. اگر روی ویندوز VLC نصب باشد، برنامه خودش پیدایش می‌کند — `find_vlc()`
+   این مسیرها را می‌گردد: `%ProgramFiles%\VideoLAN\VLC\vlc.exe`،
+   `%ProgramFiles(x86)%`، `%LOCALAPPDATA%` و پوشهٔ portable.
+۲. اگر نباشد، برنامه نسخهٔ قابل‌حمل **۳.۰.۲۱** (همان نسخهٔ میدانی) را از
+   `get.videolan.org` می‌گیرد و در `tools\vlc` باز می‌کند — بدون
+   نصب‌کننده و بدون دسترسی Administrator. این کار با درخواست پخش در VLC یا
+   با دکمهٔ «نصب VLC» در پنل خطای دیکد آغاز می‌شود و پیشرفتش روی صفحه
+   می‌آید. برای غیرفعال‌کردن: `IPTV_VLC_FETCH=0`.
+
+## هشدار صادقانه — قبل از انتخاب این بسته بخوانید
+اگر شبکهٔ ساختمان **اینترنت نداشته باشد** و روی دستگاه هم VLC نصب نباشد،
+مسیر جایگزین VLC در دسترس نخواهد بود. این فقط یک نکتهٔ تئوری نیست:
+`install\launch.ps1` شاهد میدانی مورخ ۲۰۲۶-۱۱-۲۳ را ثبت کرده که در آن
+**VLCِ بسته‌بندی‌شده کانال زنده را پخش کرد** درحالی‌که python/ffmpeg ما
+۰ بایت دریافت کردند، چون ویندوز به VLC مجوز فایروال داده بود و به اجراهای
+ما نداده بود. پس روی دستگاهی که قوانین multicast فایروال ثبت نشده، VLC
+ممکن است تنها مسیر کارکننده باشد.
+
+**توصیه:** اگر در LAN اینترنت دارید یا VLC روی دستگاه نصب است، این بسته
+۵۵٪ کوچک‌تر است و هیچ قابلیتی را از دست نمی‌دهد. اگر هیچ‌کدام، همان بستهٔ
+کامل (`PARDIK-IPTV-PORTABLE-...`) را نگه دارید.
+
+## تأیید سلامت بسته
+`SHA256SUMS.txt` فهرست همهٔ فایل‌های runtime و toolsِ داخل این بسته است:
+
+    cd PARDIK-SMART-IPTV
+    sha256sum -c SHA256SUMS.txt
+SEOF
         fi
         # user-verifiable integrity list of every bundled runtime file
         (cd "$STAGE/PARDIK-SMART-IPTV" && find runtime tools -type f -print0 |
