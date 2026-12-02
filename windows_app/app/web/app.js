@@ -1568,7 +1568,7 @@ async function mainLiveBackground() {
   S.mainLiveList = list;
   const idx = Math.max(0, list.findIndex(c => c.id === S.config.settings.last_channel));
   const item = list[idx];
-  const [src] = pickSource(item);
+  const [src] = pickSource(item, S.mcast);
   if (!src) return;
   v.hidden = false;
   S.mainLiveErrors = 0;
@@ -1881,91 +1881,75 @@ async function loadChannels(packageId) {
   S.channels = rows.filter(isChan);
   S.channels.forEach(c => { if (S.favourites.indexOf(c.id) >= 0) c._fav = true; });
 }
-function pickSourceAll(item) {
-  const proto = ((S.settings && S.settings.protocol) || "rtsp").toLowerCase();
-  let rtsp = item.rtspUrl || "";
+/* A2/A3/A6 (round 39; evidence: StyleOneTvLiveFragment$1.getPlayAddress() and
+   WebTag.buildUrl() in the decompiled 2.7.2.06 APK):
+     protocol mscore -> getUrl()    the head-end transmits the group itself
+     protocol udp    -> getUrl()
+     protocol hls    -> getHlsUrl()
+     protocol http   -> getHttpUrl()
+     protocol rtsp   -> the bean's own rtspUrl (WebTag.buildUrl uses getUrl();
+                        the fragment's switch has no rtsp case and falls to
+                        default: getHttpUrl()). NEVER a synthesized
+                        rtsp://ip:554/live/N.sdp - see A3 below.
+   `fresh` is the /api/mcast answer taken moments ago, so protocol and
+   multicast liveness are current instead of boot-time values (A4).
+   Every candidate is labelled with classify(): the old identity comparison
+   labelled a udp:// source "auto", which silently switched OFF the multicast
+   ffmpeg options (-buffer_size 8M, -fifo_size, -timeout), the live-session
+   restart in StreamEngine.ensure() and the 85 s hls.js manifest timeout -
+   the root cause of the field's 40-60 s waits and of chunky HD (A6). */
+function pickSourceAll(item, fresh) {
+  const f = fresh || {};
+  const proto = String(f.protocol ||
+                       (S.config && S.config.server && S.config.server.protocol) ||
+                       (S.settings && S.settings.protocol) || "").toLowerCase();
   const hls = item.hlsUrl || "", http = item.httpUrl || "", url = item.url || "";
-  if (!rtsp && item.number != null && S.config && S.config.settings &&
-      beanSources(item).length) {
-    rtsp = "rtsp://" + (S.config.settings.server_ip || "") + ":" +
-      (S.config.settings.rtsp_port || 554) + "/live/" + item.number + ".sdp";
-  }
-  const ff = !!(S.config && S.config.ffmpeg);
+  /* A3 (round 39): rtsp comes ONLY from the bean's own rtspUrl. The old picker
+     fabricated rtsp://{server_ip}:554/live/{number}.sdp for every bean without
+     one and put it FIRST. IptvSP.getLiveRtspUrl() has zero call sites in all
+     23,325 decompiled classes of 2.7.2.06 (and in 2.7.1.71), and the field
+     proved 10.21.0.10:554 does not answer - so that guess cost a full connect
+     timeout before the real feed was tried. With protocol=rtsp the APK's own
+     switch (StyleOneTvLiveFragment$1.getPlayAddress) has no rtsp case at all
+     and falls through to `default: return bean.getHttpUrl()`. */
+  const rtsp = item.rtspUrl || "";
+  const ff = (f.ffmpeg !== undefined) ? !!f.ffmpeg : !!(S.config && S.config.ffmpeg);
   const needsFf = (u) => { const k = classify(u); return k === "rtsp" || k === "udp" || k === "mpegts"; };
-  const mc = (S.config && S.config.multicast) || null;
+  const mc = f.multicast || (S.config && S.config.multicast) || null;
   const mcLive = !!(mc && mc.bytes > 0);
+  const mcDead = !!(mc && mc.bytes === 0 && (Date.now() / 1000 - (mc.at || 0)) < 600);
+  const isUdp = url.indexOf("udp") === 0 || url.indexOf("rtp") === 0;
   let order;
-  if (proto === "hls") order = [hls, rtsp, http, url];
-  else if (proto === "http") order = [http, hls, rtsp, url];
-  else if (mcLive && url.indexOf("udp") === 0) order = [url, hls, http, rtsp];
-  else order = [rtsp, hls, http, url];   // rtsp first: unicast beats multicast
-  const protos = { };
+  if (proto === "mscore" || proto === "udp") {
+    /* the APK's own answer; when the probe has PROVEN this machine receives
+       nothing, the head-end's own HLS/HTTP feed leads instead (Windows-only
+       pragmatism - the Android box never sees a dead IGMP path) */
+    order = mcDead ? [hls, http, url, rtsp] : [url, hls, http, rtsp];
+  }
+  else if (proto === "hls") order = [hls, http, url, rtsp];
+  else if (proto === "http") order = [http, hls, url, rtsp];
+  /* protocol=rtsp: the bean's own rtspUrl leads; with none, follow the APK's
+     `default:` branch (getHttpUrl()) rather than inventing a .sdp address. */
+  else if (proto === "rtsp") order = (mcLive && isUdp) ? [url, rtsp, hls, http]
+                                                       : [rtsp, http, hls, url];
+  else order = (mcLive && isUdp) ? [url, hls, http, rtsp] : [hls, http, url, rtsp];
   const out = [];
   for (const u of order) {
     if (!u || out.some(x => x[0] === u)) continue;
     if (!ff && needsFf(u)) continue;
-    out.push([u, u === rtsp ? "rtsp" : (u === hls ? "hls" : (u === http ? "http" : "auto"))]);
+    out.push([u, classify(u)]);
   }
-  if (!out.length) for (const u of order) if (u) out.push([u, "auto"]);
+  if (!out.length) for (const u of order) if (u) out.push([u, classify(u)]);
   return out;
 }
 
-function pickSource(item) {
-  return pickSourceAll(item)[0] || ["", ""];
+function pickSource(item, fresh) {
+  return pickSourceAll(item, fresh)[0] || ["", ""];
 }
-
-function pickSourceLegacy(item) {
-  const proto = ((S.settings && S.settings.protocol) || "rtsp").toLowerCase();
-  let rtsp = item.rtspUrl || "";
-  const hls = item.hlsUrl || "", http = item.httpUrl || "", url = item.url || "";
-  if (!rtsp && item.number != null && S.config && S.config.settings &&
-      beanSources(item).length) {
-    /* IptvSP.getLiveRtspUrl(n): the APK's UNICAST feed - rtsp://ip:554/live/n.sdp.
-       A bean that only carries udp:// must not drag the player onto multicast:
-       multicast dies at firewalls and subnet borders, unicast rtsp does not. */
-    rtsp = "rtsp://" + (S.config.settings.server_ip || "") + ":" +
-      (S.config.settings.rtsp_port || 554) + "/live/" + item.number + ".sdp";
-  }
-  const mc = (S.config && S.config.multicast) || null;
-  const mcDead = mc && mc.bytes === 0 && (Date.now() / 1000 - (mc.at || 0)) < 600;
-  if (mc && mc.bytes > 0 && url.indexOf("udp") === 0) {
-    const ff0 = !!(S.config && S.config.ffmpeg);
-    if (ff0) return [url, "udp"];
-  }
-  if (mcDead && url.indexOf("udp") === 0) {
-    const ff = !!(S.config && S.config.ffmpeg);
-    if (rtsp && ff) return [rtsp, "rtsp"];
-    if (hls) return [hls, "hls"];
-    if (http) return [http, "http"];
-  }
-  /* RTSP / UDP / MPEG-TS only play through the local FFmpeg remux
-     (/stream/play). If ffmpeg.exe is missing - a machine installed without
-     internet, or a blocked PyPI download - preferring the head-end's HLS or
-     plain-HTTP URL keeps the channel playing instead of showing a black screen. */
-  const ff = !!(S.config && S.config.ffmpeg);
-  const needsFf = (u) => { const k = classify(u); return k === "rtsp" || k === "udp" || k === "mpegts"; };
-  if (proto === "hls" && hls) return [hls, "hls"];
-  if (proto === "http" && http) return [http, "http"];
-  if (proto === "udp" && url.indexOf("udp") === 0) {
-    /* multicast is the last resort on Windows - see choose_play_source() */
-    if (rtsp && ff) return [rtsp, "rtsp"];
-    if (hls) return [hls, "hls"];
-    if (http) return [http, "http"];
-    return [url, "udp"];
-  }
-  if (proto === "rtsp" && rtsp) {
-    if (ff || (!hls && !http)) return [rtsp, "rtsp"];
-    return [hls || http, hls ? "hls" : "http"];
-  }
-  const cands = [[hls, "hls"], [http, "http"], [rtsp, "rtsp"], [url, "auto"]];
-  for (const c of cands) {
-    if (!c[0]) continue;
-    if (!ff && needsFf(c[0])) continue;
-    return c;
-  }
-  for (const c of cands) if (c[0]) return c;
-  return [url || rtsp || http || hls, proto];
-}
+/* A5 (round 39): pickSourceLegacy() lived here - a second, contradictory copy
+   of the same ordering rule with NO callers (and it preferred the synthesized
+   rtsp://ip:554/live/N.sdp feed that IptvSP.getLiveRtspUrl() never builds in
+   the shipped app). Removed so pickSourceAll() is the single implementation. */
 function classify(u) {
   u = (u || "").toLowerCase();
   if (u.indexOf("rtsp://") === 0) return "rtsp";
@@ -2021,11 +2005,31 @@ async function playItem(item, opts) {
   S._aoDone = false;
   S._hlsRecov = false;
   if (!(opts && opts.keepMode)) S.playerCtx.mode = "";
-  if (!(opts && opts.keepRetry)) S.playerCtx.mcRetried = false;
+  if (!(opts && opts.keepRetry)) { S.playerCtx.mcRetried = false; S.playerCtx.falls = 0; }
+  /* A4 (round 39): ask the backend for the CURRENT protocol and multicast
+     liveness right now. /api/config is fetched at boot, and the multicast
+     probe only runs when a channel list loads - so the ordering used to see
+     stale values exactly on the first zap after opening a list. */
+  let fresh = null;
+  try {
+    fresh = await Promise.race([
+      fetch("/api/mcast").then(r => r.json()),
+      new Promise(res => setTimeout(() => res(null), 700))]);
+  } catch (e) { fresh = null; }
+  if (fresh) S.mcast = fresh;
+  const protoNow = String((fresh && fresh.protocol) ||
+                          (S.config && S.config.server && S.config.server.protocol) ||
+                          ((S.settings || {}).protocol) || "").toLowerCase();
+  const tsm = (fresh && fresh.traffic_save_mode !== undefined)
+    ? fresh.traffic_save_mode : (S.settings || {}).trafficSaveMode;
   if (S.playerCtx.kind === "live" && !(opts && opts.keepHandshake) &&
-      (((S.settings || {}).protocol || "") + "").toLowerCase() === "mscore") {
-    /* BEFORE any play URL is built and before hls.js/ffmpeg start; the
-       start-watchdogs below are armed only after this returns. */
+      protoNow === "mscore" && tsm !== false) {
+    /* B1: the APK handshakes ONLY when isTrafficSaveMode() && protocol==mscore
+       (StyleOneTvLiveFragment.playTV():254, LivePlayerActivity:597); with
+       trafficSaveMode=false the head-end transmits continuously and the POST
+       plus its polls are pure latency. BEFORE any play URL is built and before
+       hls.js/ffmpeg start; the start-watchdogs below are armed only after this
+       returns. */
     await mscoreActivate(item);
   }
   const video = $("#video");
@@ -2038,7 +2042,7 @@ async function playItem(item, opts) {
     pet0.setAttribute("data-i18n", "decoding_video_failed"); applyI18n();
   }
   S.playerCtx.queue = (opts && opts.keepQueue && S.playerCtx.queue && S.playerCtx.queue.length)
-    ? S.playerCtx.queue : pickSourceAll(item);
+    ? S.playerCtx.queue : pickSourceAll(item, fresh);
   const [src, proto] = S.playerCtx.queue[0] || ["", ""];
   S.playerCtx.origSrc = src;
   S.playerCtx.proto = proto;
@@ -2046,11 +2050,16 @@ async function playItem(item, opts) {
      join; say so on the loader instead of letting the spinner spin mute. */
   clearTimeout(S._mcHint);
   if (proto === "udp") {
+    /* E2: now that candidates carry classify() labels this hint actually
+       fires for multicast - the old picker labelled udp:// sources "auto", so
+       the hint AND hls.js's 85 s manifest timeout were dead code. Name the
+       group so a field photo says which flow is warming up. */
+    const grp = (String(src).match(/([\d]{1,3}(?:\.[\d]{1,3}){3}:[\d]+)/) || [""])[0];
     S._mcHint = setTimeout(function () {
       const lt = $("#player-loading span");
       if (lt && $("#player-loading").style.display !== "none")
-        lt.textContent = (nm(item) || "") +
-          " — پیوند مولتی‌کست؛ نخستین پخش تا ~۱ دقیقه طول می‌کشد…";
+        lt.textContent = (nm(item) || "") + (grp ? " — " + grp : "") +
+          " — پیوند مولتی‌کست؛ نخستین پخش یک گروه سرد تا ~۱ دقیقه طول می‌کشد…";
     }, 12000);
   }
   /* BaseApplication.curPlayingLiveProgramName -> UpdateClient?name=... */
@@ -2127,6 +2136,7 @@ async function playItem(item, opts) {
     $("#player-error").hidden = true;
     S.vlcTried = false;
     S.playerCtx.autoTried = false;
+    S.playerCtx.falls = 0;
     playItem(S.playerCtx.item, { noAd: true });
   };
   const vlcBtn = $("#player-vlc");
@@ -2285,11 +2295,19 @@ async function showPlayerError(extra, opts) {
     return;
   }
   const q = (S.playerCtx && S.playerCtx.queue) || [];
-  if (q.length > 1 && !S.playerCtx.autoTried) {
+  /* E1 (round 39): the field saw the error panel and THEN picture, because
+     only ONE automatic fallback was allowed (`autoTried`) - with a 3-4 entry
+     queue the second dead source went straight to the panel while a later
+     candidate would have played. Walk the whole queue instead: it shrinks on
+     every attempt so it cannot loop, with a hard cap of 4 for safety, and the
+     handshake is not repeated for the same channel. */
+  S.playerCtx.falls = S.playerCtx.falls || 0;
+  if (q.length > 1 && S.playerCtx.falls < 4) {
+    S.playerCtx.falls += 1;
     S.playerCtx.autoTried = true;
     S.playerCtx.queue = q.slice(1);
     toast(t("src_fallback", "این منبع پخش نشد؛ منبع بعدی همان کانال امتحان می‌شود…"));
-    playItem(S.playerCtx.item, { noAd: true, keepQueue: true });
+    playItem(S.playerCtx.item, { noAd: true, keepQueue: true, keepHandshake: true });
     return;
   }
   $("#player-loading").style.display = "none";

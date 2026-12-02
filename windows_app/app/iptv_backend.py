@@ -748,6 +748,28 @@ class Api(object):
     def get_subtitle_style(self):
         return api_get("GetSubtitleStyle", self._m())
 
+    # ---- round 39: the two WebTag values that were missing here AND have a
+    # real call site in the shipped app. The other fourteen (GetFavorite,
+    # AddFavorite, RemoveFavorite, GetEmergencyBroadcast, getCentralServerIp,
+    # GetCurrentTimeMillis, GetClientCheckOutOrder, GetCheckInInfo,
+    # GetCommodity, GetCommodityType, GetProduct, GetAlbum's siblings,
+    # GetHuaXi, apk/getClientBackgroundImages) are declared in WebTag.java but
+    # referenced by NO class in either 2.7.1.71 or 2.7.2.06 - their parameter
+    # shapes are therefore unknowable from the source, and inventing them
+    # would only add 404 noise. Verified with:
+    #   grep -rl "GetFavorite" java_all | grep -v WebTag.java   -> 0 files
+    def update_room_info(self, room_number):
+        """SettingsActivity:294 - GET UpdateRoomInfo?mac=&roomNumber="""
+        return api_get("UpdateRoomInfo",
+                       {"mac": self.mac(), "roomNumber": room_number})
+
+    def get_album(self, type_id=None):
+        """MusicActivity:89 - GET GetAlbum?typeId="""
+        p = {}
+        if type_id is not None:
+            p["typeId"] = type_id
+        return api_get("GetAlbum", p)
+
 
 API = Api()
 
@@ -768,6 +790,7 @@ PARAM_ALIAS = {
     "type": "type_",
     "wakeupTime": "wakeup_time",
     "orderId": "order_id",
+    "roomNumber": "room_number",
 }
 
 # --------------------------------------------------------------------------- #
@@ -1093,6 +1116,33 @@ class ConnectionEngine(object):
         self.last_error = ""
         if data != self.settings:
             self.settings = data
+            # A1/D (round 39, evidence: bean/Settings.java + WebTag.buildUrl +
+            # StyleOneTvLiveFragment$1.getPlayAddress): the head-end's Settings
+            # bean is the ONLY authority for which of url/rtspUrl/httpUrl/
+            # hlsUrl a channel plays with. Until now this method logged
+            # `protocol` and threw the rest away, so every picker downstream
+            # believed the bean default "rtsp". Store protocol where the
+            # pickers read it, and keep the whole bean namespaced so the
+            # overlay and /api/config can show what the head-end ordered.
+            proto = str(data.get("protocol") or "").strip().lower()
+            if proto:
+                SETTINGS.set("_server_protocol", proto)
+            SETTINGS.set("_server_traffic_save", bool(data.get("trafficSaveMode")))
+            for k in ("playerFlag", "tfPlayerFlag", "timeout", "streamMediaIp",
+                      "streamMediaPort", "timeshiftServerIp",
+                      "timeshiftServerPort", "timeshiftPlayIp",
+                      "timeshiftPlayPort", "timeshiftPlayPath",
+                      "timeshiftPlayProtocol", "timeshiftDays",
+                      "timeshiftHours", "epg", "showPackage", "enterLivePage",
+                      "skipWelcomePage", "pictureInterval", "apkUpdateType",
+                      "changeChannelType", "recordMode", "chargeMode",
+                      "vodFreeMinutes", "activeAdv", "advVideoEM",
+                      "serverIpAddress", "timeZone", "timeFormat",
+                      "trafficSaveMode", "showLogo", "showWaterMark",
+                      "showWeather", "city", "hotelName", "hotelNameEn",
+                      "operatorNumber", "phone", "symbol", "layout"):
+                if k in data:
+                    SETTINGS.set("_srv_" + k, data.get(k))
             self.pms_type = int(data.get("pmsType") or 0)
             self.is_get_pms_data = self.pms_type != 0
             lang = data.get("language")
@@ -2468,6 +2518,23 @@ MSCORE = {"name": "", "start_ready": None, "polls": 0, "ready": None,
 def mscore_call(which, name):
     """which in ("start", "status"): ONE request, no blocking loop."""
     rec = {"ready": False, "raw": None, "error": None}
+    # B1 (round 39): StyleOneTvLiveFragment.playTV():254 and
+    # LivePlayerActivity:597 run the transmit handshake ONLY when
+    # isTrafficSaveMode() && getProtocol().equals("mscore"). A head-end that
+    # publishes trafficSaveMode=false transmits continuously, so the POST and
+    # its polls are pure latency - skip them and report why.
+    ss = CONNECTION.state().get("server_settings") or {}
+    tsm = ss.get("trafficSaveMode")
+    if tsm is not None and str(tsm).strip().lower() not in ("1", "true", "yes"):
+        rec["ready"] = True
+        rec["error"] = ("skipped: head-end trafficSaveMode=%r (APK only "
+                        "handshakes in traffic-save mode)" % (tsm,))
+        MSCORE.update(name=name, start_ready=True, polls=0, ready=True,
+                      raw=None, error=rec["error"], at=time.time(),
+                      no_route=False)
+        CONNECTION.note("mscore %s name=%r skipped (trafficSaveMode=%r)"
+                        % (which, name, tsm))
+        return rec
     if MSCORE.get("no_route"):
         # field 2026-11-30: every channel of the field night got HTTP 404 on
         # GetLiveStart - this head-end has no such route at all. One proof is
@@ -2479,10 +2546,15 @@ def mscore_call(which, name):
             raw = (API.get_live_start(name) if which == "start"
                    else API.get_live_status(name))
             rec["raw"] = raw
+            # B2 (round 39): bean/TransmitTvResulrBean declares
+            # `private int ready = 1;`, so Gson leaves an ABSENT or unparseable
+            # field at 1 and the APK plays immediately. Failing closed here
+            # turned a head-end that answers {} into ten 2 s polls per zap.
             try:
-                rec["ready"] = int((raw or {}).get("ready") or 0) != 0
+                v = raw.get("ready") if isinstance(raw, dict) else None
+                rec["ready"] = int(1 if v is None else v) != 0
             except Exception:
-                rec["ready"] = False
+                rec["ready"] = True
         except Exception as e:
             rec["error"] = str(e)
             if " 404" in str(e) or " 405" in str(e):
@@ -2901,6 +2973,16 @@ class StreamSession(object):
     def __init__(self, key, source, protocol, mode="copy"):
         self.key = key
         self.source = source
+        # A6 (round 39): the web picker used to label a udp:// source "auto",
+        # and `protocol` gates the multicast ffmpeg options in start(), the
+        # live-session restart in StreamEngine.ensure() and the playlist waits.
+        # A stale or wrong label therefore silently downgraded a multicast
+        # session to unicast behaviour. The URL scheme is the FACT and the
+        # label is only a hint, so derive the protocol from the source.
+        if source.startswith(("udp://", "rtp://")):
+            protocol = "udp"
+        elif source.startswith("rtsp://"):
+            protocol = "rtsp"
         self.protocol = protocol
         self.mode = mode if mode in ("copy", "transcode") else "copy"
         self.escalated = False
@@ -3275,50 +3357,12 @@ class StreamEngine(object):
 STREAMS = StreamEngine()
 
 
-def choose_play_source(item, settings_obj=None):
-    """Replicates Android protocol selection over LiveTV/VodVideo fields."""
-    s = settings_obj or SETTINGS
-    try:
-        proto = (s.get("_server_protocol") or "rtsp").lower()
-    except Exception:
-        proto = "rtsp"
-    rtsp = item.get("rtspUrl") or ""
-    hls = item.get("hlsUrl") or ""
-    http = item.get("httpUrl") or ""
-    url = item.get("url") or ""
-    if not rtsp and item.get("number") is not None:
-        # IptvSP.getLiveRtspUrl(n) = rtsp://{server_ip}:554/live/{n}.sdp - the
-        # APK's unicast feed. Without it a bean with only a udp:// url drags
-        # the player onto multicast, which never crosses subnets/firewalls.
-        try:
-            rtsp = "rtsp://%s:%d/live/%s.sdp" % (
-                s.get("server_ip"), int(s.get("rtsp_port") or 554), item.get("number"))
-        except Exception:
-            pass
-    if proto == "hls" and hls:
-        return hls, "hls"
-    if proto == "http" and http:
-        return http, "http"
-    if proto == "udp" and url.startswith("udp"):
-        # 2026-11-28 field: the per-interface probe proved multicast flows
-        # (3/3 groups on iface 10.21.3.94) while rtsp 554 is filtered - when
-        # the probe has bytes, multicast is the FIRST resort, not the last.
-        if MULTICAST.get("bytes", 0) > 0 and find_ffmpeg():
-            return url, "udp"
-        if rtsp and find_ffmpeg():
-            return rtsp, "rtsp"
-        if hls:
-            return hls, "hls"
-        if http:
-            return http, "http"
-        return url, "udp"
-    if proto == "rtsp" and rtsp:
-        return rtsp, "rtsp"
-    # graceful fallbacks
-    for cand, p in ((hls, "hls"), (http, "http"), (rtsp, "rtsp"), (url, "auto")):
-        if cand:
-            return cand, p
-    return url or rtsp or http or hls, proto
+# A5 (round 39): choose_play_source() used to live here - a second,
+# contradictory copy of the source-ordering rule with NO callers, reading a
+# `_server_protocol` key that nothing ever wrote (so it always answered
+# "rtsp"). The single implementation is pickSourceAll() in app/web/app.js,
+# which now mirrors StyleOneTvLiveFragment$1.getPlayAddress() case by case:
+# mscore/udp -> getUrl(), hls -> getHlsUrl(), http -> getHttpUrl().
 
 
 def norm_media_url(u):
@@ -3341,6 +3385,100 @@ def classify(url):
     if u.endswith(".ts") or "/ts" in u or u.startswith("http") and ".ts?" in u:
         return "mpegts"
     return "http"
+
+
+def rec_url(item):
+    """C9 (round 39): RecPlayerActivity.playRecProg():307 builds a recorded /
+    timeshift programme URL as
+
+        "http://" + Settings.timeshiftServerIp + ":" + timeshiftServerPort
+                  + "/" + RecordType.getUrl()
+
+    The port used to probe a list of guessed path templates instead
+    (TS_PATH_CANDIDATES); the head-end already publishes host and port in
+    GetSettings, so build it the way the APK does and keep the probe only as
+    the fallback for deployments that publish nothing."""
+    if not isinstance(item, dict):
+        return ""
+    rel = str(item.get("url") or "").strip()
+    if not rel:
+        return ""
+    if rel.startswith(("http://", "https://", "rtsp://", "udp://", "rtp://")):
+        return rel
+    ss = CONNECTION.state().get("server_settings") or {}
+    ip = str(ss.get("timeshiftServerIp")
+             or SETTINGS.get("_srv_timeshiftServerIp")
+             or SETTINGS.get("server_ip") or "")
+    if not ip:
+        return ""
+    try:
+        port = int(ss.get("timeshiftServerPort")
+                   or SETTINGS.get("_srv_timeshiftServerPort") or 8060)
+    except Exception:
+        port = 8060
+    return "http://%s:%d/%s" % (ip, port, rel.lstrip("/"))
+
+
+def enrich_rec(res):
+    """Attach playUrl (rec_url) to every bean of a GetRecTV / GetRecProgram /
+    GetEpgRecProgram answer so the UI can play records without guessing."""
+    if isinstance(res, dict):
+        if res.get("url") and not res.get("playUrl"):
+            u = rec_url(res)
+            if u:
+                res["playUrl"] = u
+        for v in list(res.values()):
+            if isinstance(v, (dict, list)):
+                enrich_rec(v)
+    elif isinstance(res, list):
+        for b in res:
+            if isinstance(b, (dict, list)):
+                enrich_rec(b)
+    return res
+
+
+# C8 (round 39): /api/call could only reach Api.get_* methods, so the endpoints
+# whose APK call sites are NOT "getters" were unreachable from the UI -
+# UpdateRoomInfo (SettingsActivity:294) above all. The APK's own HttpUtil
+# exposes every tag from every Activity, so resolve `ep` as get_<ep> first and
+# then as a bare Api method - but only one from this allow-list, which is
+# exactly the set of non-getter WebTag calls in the decompiled app. Anything
+# else (`mac`, `_m`, future helpers) is not an endpoint and stays unreachable.
+API_WRITE_EPS = frozenset({
+    "update_room_info", "update_client", "add_vod_record", "update_vod_click",
+    "add_adv_history", "add_food_order", "add_goods_order",
+    "add_checkout_order", "add_consume",
+})
+
+
+def dispatch_api_call(ep, params):
+    """Returns (status, payload). status 200 on success, 404 unknown, 502 error."""
+    ep = str(ep or "")
+    params = {(PARAM_ALIAS.get(k, k) if k not in ("ep",) else k): v
+              for k, v in (params or {}).items()}
+    params.pop("ep", None)
+    fn = getattr(API, "get_" + ep, None)
+    if not callable(fn) and ep in API_WRITE_EPS:
+        fn = getattr(API, ep, None)
+    if not callable(fn):
+        return 404, {"error": "unknown endpoint"}
+    try:
+        res = fn(**params) if params else fn()
+    except Exception as e:
+        return 502, {"error": str(e)}
+    if ep == "live_tv" and isinstance(res, list):
+        schedule_multicast_probe(res)
+        if time.time() - TIMESHIFT["at"] > 300:
+            probe_timeshift_background()
+        if TIMESHIFT["tmpl"]:
+            for b in res:
+                if isinstance(b, dict) and not b.get("hlsUrl"):
+                    n = b.get("number") or b.get("id")
+                    if n is not None:
+                        b["hlsUrl"] = TIMESHIFT["tmpl"].replace("{n}", str(n))
+    if ep in ("rec_tv", "rec_program", "epg_rec_program"):
+        enrich_rec(res)
+    return 200, res
 
 
 # --------------------------------------------------------------------------- #
@@ -3639,6 +3777,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "version": APP_VERSION_NAME,
                                    "mode": APP_MODE})
             if path == "/api/config":
+                ss = CONNECTION.state().get("server_settings") or {}
                 cfg = {"version": APP_VERSION_NAME,
                        "version_code": APP_VERSION_CODE,
                        "build": BUILD_STAMP,
@@ -3659,7 +3798,24 @@ class Handler(BaseHTTPRequestHandler):
                               if k != "password"}, {})
                 _sec("server", lambda: {
                     "address": SETTINGS.address(),
-                    "protocol": SETTINGS.get("_server_protocol", "rtsp")}, {})
+                    # A1 (round 39): report what the head-end ORDERED in
+                    # GetSettings instead of the bean default "rtsp" - the
+                    # pickers, the loader hint and the overlay all read this.
+                    "protocol": str(ss.get("protocol")
+                                    or SETTINGS.get("_server_protocol")
+                                    or "").strip().lower(),
+                    "traffic_save_mode": bool(ss.get("trafficSaveMode")),
+                    "player_flag": ss.get("playerFlag"),
+                    "tf_player_flag": ss.get("tfPlayerFlag"),
+                    "timeout": ss.get("timeout"),
+                    "stream_media": "%s:%s" % (ss.get("streamMediaIp") or "?",
+                                               ss.get("streamMediaPort") or "?"),
+                    "timeshift_server": "%s:%s" % (
+                        ss.get("timeshiftServerIp") or "?",
+                        ss.get("timeshiftServerPort") or "?"),
+                    "epg": bool(ss.get("epg")),
+                    "show_package": bool(ss.get("showPackage")),
+                    "settings_keys": len(ss)}, {})
                 _sec("local_ip", detect_local_ip, "")
                 _sec("mac", lambda: SETTINGS.get("device_mac"), "")
                 _sec("ffmpeg", lambda: bool(find_ffmpeg()), False)
@@ -3692,6 +3848,23 @@ class Handler(BaseHTTPRequestHandler):
                 # overlay reads this to show "mscore handshake: ready=… polls=…"
                 _sec("mscore", lambda: dict(MSCORE), {})
                 return self._json(cfg)
+            if path == "/api/mcast":
+                # A4 (round 39): tiny and always fresh. /api/config is fetched
+                # at boot, but the multicast probe only runs when a channel
+                # list loads - so the player asks HERE, immediately before it
+                # orders its candidate sources, and the ordering sees the
+                # liveness of this minute instead of the one at boot.
+                ss = CONNECTION.state().get("server_settings") or {}
+                return self._json({
+                    "multicast": dict(MULTICAST),
+                    "protocol": str(ss.get("protocol")
+                                    or SETTINGS.get("_server_protocol")
+                                    or "").strip().lower(),
+                    "traffic_save_mode": bool(ss.get("trafficSaveMode")),
+                    "mscore": dict(MSCORE),
+                    "ffmpeg": bool(find_ffmpeg()),
+                    "vlc_installed": bool(find_vlc()),
+                    "ts": time.time()})
             if path == "/api/network":
                 global NETWORK
                 NETWORK = detect_network()
@@ -3738,25 +3911,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/call":
                 ep = q.get("ep", [""])[0]
                 params = {PARAM_ALIAS.get(k, k): v[0] for k, v in q.items() if k != "ep"}
-                try:
-                    fn = getattr(API, "get_" + ep) if hasattr(API, "get_" + ep) else None
-                    if fn is None:
-                        return self._json({"error": "unknown endpoint"}, 404)
-                    res = fn(**params) if params else fn()
-                    if ep == "live_tv" and isinstance(res, list):
-                        schedule_multicast_probe(res)
-                        if time.time() - TIMESHIFT["at"] > 300:
-                            probe_timeshift_background()
-                        if TIMESHIFT["tmpl"]:
-                            for b in res:
-                                if isinstance(b, dict) and not b.get("hlsUrl"):
-                                    n = b.get("number") or b.get("id")
-                                    if n is not None:
-                                        b["hlsUrl"] = TIMESHIFT[
-                                            "tmpl"].replace("{n}", str(n))
-                    return self._json(res)
-                except Exception as e:
-                    return self._json({"error": str(e)}, 502)
+                st, payload = dispatch_api_call(ep, params)
+                return self._json(payload, st)
             if path == "/api/raw":
                 rp = q.get("path", [""])[0]
                 try:
@@ -3802,6 +3958,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(ensure_vlc("player banner"))
         if u.path == "/api/update/apply":
             return self._json(update_apply())
+        if u.path == "/api/call":
+            # C8: POST twin of GET /api/call, for endpoints whose APK call site
+            # sends a body - UpdateRoomInfo (SettingsActivity:294), AddFoodOrder,
+            # AddGoodsOrder, AddCheckoutOrder, AddConsume, AddVodRecord...
+            ep = str((data or {}).get("ep") or "")
+            params = {k: v for k, v in (data or {}).items() if k != "ep"}
+            st, payload = dispatch_api_call(ep, params)
+            return self._json(payload, st)
         if u.path == "/api/live/start":
             name = str((data or {}).get("name") or "")
             rec = mscore_call("start", name)

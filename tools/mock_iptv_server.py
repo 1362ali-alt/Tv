@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Mock of the PARDIK/DEXIN IPTV manager server (10.21.0.10:8030 contract).
 Used ONLY for local testing of the Windows client. Not shipped behaviour."""
+import os
 import json, os, time, re, socket, subprocess, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.parse
@@ -43,6 +44,8 @@ def announce_loop():
                 pass
         time.sleep(max(1.0, float(cfg["every"])))
 
+ROOM = [""]   # round 39: last roomNumber seen via UpdateRoomInfo
+
 SETTINGS = {
     # v2.7.2.06 Settings bean adds: epg, caterSub, tfPlayerFlag, appShowInMenu
     # and changes the built-in defaults layout 4 -> 0, trafficSaveMode 1 -> 0.
@@ -51,7 +54,9 @@ SETTINGS = {
     # language / defaultLanguage are the platform's flags: PingServerActivity's
     # map has 1 = en, 2/3 = zh, 8/9 = fa, 12/13 = ar, 16/17 = ru ...  Pardik's
     # residential deployment is Persian, so the head-end sends 8.
-    "protocol": "http", "playerFlag": 0, "layout": 0, "language": 8, "defaultLanguage": 8,
+    # round 39: the ordering fix must be testable against the protocol the
+    # FIELD head-end publishes (mscore), not only the mock default (http).
+    "protocol": os.environ.get("MOCK_PROTOCOL", "http"), "playerFlag": 0, "layout": 0, "language": 8, "defaultLanguage": 8,
     "hotelName": "مجتمع مسکونی رونیکا پالاس کوهک", "hotelNameEn": "Ronika Palace Residential Complex, Kahak", "city": "Tehran",
     "phone": "021-0000000", "symbol": "$", "chargeMode": 1, "pmsType": 1, "timeout": 1,
     "pictureInterval": 8, "indexArea": 1, "vodFreeMinutes": 5, "apkUpdateType": 1,
@@ -62,7 +67,8 @@ SETTINGS = {
     "timeshiftServerIp": "127.0.0.1", "timeshiftServerPort": 9090,
     "timeshiftPlayIp": "127.0.0.1", "timeshiftPlayPort": "8080",
     "timeshiftPlayPath": "/iptv2/vod", "timeshiftPlayProtocol": "http",
-    "streamMediaIp": "", "streamMediaPort": 0, "trafficSaveMode": False,
+    "streamMediaIp": "", "streamMediaPort": 0,
+    "trafficSaveMode": os.environ.get("MOCK_TSM", "0") == "1",
     "activeAdv": True, "activeXiaodu": False, "advVideoEM": True, "cater": True,
     "checkOutCleanFavorite": False, "operatorNumber": "", "timeFormat": "HH:mm", "timeZone": "",
     "menuSceneryVisible": True, "menuRecVisible": True, "menuAppVisible": True,
@@ -459,6 +465,12 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return None
+            if name == "MOCK-NOREADY":
+                # B2 fixture: a head-end whose answer carries no `ready` field
+                # at all. TransmitTvResulrBean declares `int ready` with NO
+                # initializer, i.e. the APK's own default is ready=1, so a
+                # missing field must FAIL OPEN, not stall the player.
+                return self._j({"status": 200})
             ready = 0 if name in ("MOCK-LATE", "MOCK-NEVER") else 1
             self._ms_status.setdefault(name, 0)
             return self._j({"ready": ready})
@@ -469,6 +481,8 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return None
+            if name == "MOCK-NOREADY":
+                return self._j({"status": 200})
             if name == "MOCK-NEVER":
                 return self._j({"ready": 0})
             if name == "MOCK-LATE":
@@ -495,6 +509,23 @@ class H(BaseHTTPRequestHandler):
         if p == "/mock/state":
             return self._j({"announce": dict(ANNOUNCE), "port": PORT, "now": NOW(),
                             "mode": MOCK_MODE, "homepage": [t["type"] for t in homepage()]})
+        if p == "/iptv2/manager/GetAlbum":
+            # round 39: MusicActivity.java:89 -> IptvSP.getUrl("GetAlbum")?typeId=
+            return self._j([{"id": 1, "name": "آلبوم نمونه", "typeId": q.get("typeId", ["1"])[0],
+                             "imagePath": "music/album1.jpg",
+                             "musics": [{"id": 11, "name": "قطعه یک", "url": "music/a.mp3"},
+                                        {"id": 12, "name": "قطعه دو", "url": "music/b.mp3"}]}])
+        if p == "/iptv2/manager/UpdateRoomInfo":
+            # round 39: SettingsActivity.java:294 -> ?mac=&roomNumber=
+            ROOM[0] = q.get("roomNumber", [""])[0]
+            return self._j({"status": 200, "roomNumber": ROOM[0]})
+        if p == "/iptv2/manager/GetRecProgram":
+            # round 39: RecPlayerActivity.java:307 builds the play URL from the
+            # RELATIVE path returned here + timeshiftServerIp:timeshiftServerPort
+            return self._j([{"id": 7, "liveId": int(q.get("liveId", ["3"])[0]),
+                             "name": "ضبط شبانه", "url": "rec/2026/11/18/0003.ts",
+                             "startTime": NOW() // 1000 - 3600,
+                             "endTime": NOW() // 1000}])
         if p == "/iptv2/manager/GetSettings":
             return self._j(SETTINGS)
         if p == "/iptv2/manager/GetClient":
