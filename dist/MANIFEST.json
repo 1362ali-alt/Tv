@@ -1,98 +1,100 @@
 {
- "portable": {
-  "name": "PARDIK-IPTV-PORTABLE-2.7.2.06-4363c81.zip",
-  "commit": "4363c81",
-  "sha256": "fe876a0f07b1947614b8f312089882752e842c1df00c57da9fee9ecef7a4eb0e",
-  "size": 99701738,
-  "entries": 953,
-  "note": "FULL portable build: CPython 3.12.8 + FFmpeg + VLC bundled inside, no internet or installer needed on the target machine. Contains the round-39 APK-source audit fixes (register: analysis/DEFECTS_R39.md).",
-  "drive_id": "1_7HNTrAMppyhy3c-4Gi9VOhT13EESpbm",
-  "drive_url": "https://drive.google.com/file/d/1_7HNTrAMppyhy3c-4Gi9VOhT13EESpbm/view",
-  "url": "https://drive.google.com/file/d/1_7HNTrAMppyhy3c-4Gi9VOhT13EESpbm/view",
-  "in_git": false,
-  "provenance": "vendor/PROVENANCE.txt inside the zip; runtime hashes in SHA256SUMS.txt"
- },
- "commit": "4363c81",
- "source": {
-  "name": "PARDIK-SOURCE-4363c81.zip",
-  "commit": "4363c81",
-  "sha256": "0279871c4ce0eee7c6fc5c3f2bd709a639f9d393e8b24636548a7bb2595688ba",
-  "size": 12511138,
-  "entries": 525,
-  "note": "program source for review: app, app_assets, install, tools, launchers, READMEs, reports",
-  "drive_id": "1Hj-JnY76gEtFdICq7fUJQYK8hdQO4i2p",
-  "drive_url": "https://drive.google.com/file/d/1Hj-JnY76gEtFdICq7fUJQYK8hdQO4i2p/view",
-  "url": "https://drive.google.com/file/d/1Hj-JnY76gEtFdICq7fUJQYK8hdQO4i2p/view",
-  "in_git": false
- },
- "apk_full_source": {
-  "commit": "42d945b",
-  "apk_v2_sha256": "0d3913303f4e5b333e618e02b5fe89df1f1c45131eee7ffebc8d1a6d1609bc84",
-  "apk_v1_sha256": "349e1dcea7c3eafdc5f9ac31e88ab45c9958c2d0a33b97c6877e1f5d849e408d",
-  "signer_cert_sha256": "91c2529d2ddf46f7501e1bb90f7d8edc9fe9ded0ea9491f10083aaebad98a982",
-  "files": {
-   "v2_code": {
-    "name": "PARDIK-APK-FULL-SOURCE-2.7.2.06-42d945b-1-code.zip",
-    "sha256": "27ddee0b65c987799c807116c14da3a5b6ce2555c7fb9552d5350a4045a3d235",
-    "size": 22854453,
-    "entries": 24207,
-    "note": "v2.7.2.06: all 23325 decompiled classes (0 fail), 778 decoded XML, resources.arsc dump, manifest+provenance",
-    "drive_id": "1p_p_OHuzenfEA-QfVDOzMpGCXQYk_Jo5",
-    "drive_url": "https://drive.google.com/file/d/1p_p_OHuzenfEA-QfVDOzMpGCXQYk_Jo5/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md",
-    "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-FULL-SOURCE-2.7.2.06-42d945b-1-code.zip",
-    "in_git": true
-   },
-   "v2_raw": {
-    "name": "PARDIK-APK-FULL-SOURCE-2.7.2.06-42d945b-2-raw.zip",
-    "sha256": "f4abb97509378de12cdbb8aafe64a9dc8561c7628346c29f6bbb46fced555dab",
-    "size": 54366096,
-    "entries": 1908,
-    "note": "v2.7.2.06: raw APK contents byte-for-byte (dex, arsc, manifest, res, assets, lib, META-INF) (Drive only: byte-identical to the owner's original APK)",
-    "drive_id": "1yF0TXFDcQO6oh2G0QV28jDRUForIw_hL",
-    "drive_url": "https://drive.google.com/file/d/1yF0TXFDcQO6oh2G0QV28jDRUForIw_hL/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md",
-    "in_git": false
-   },
-   "v1_code": {
-    "name": "PARDIK-APK-FULL-SOURCE-2.7.1.71-42d945b-1-code.zip",
-    "sha256": "0e7c2687c06cb63433fe51c1d2fe90ee85f2ef3243c4afcf170150d628c509b4",
-    "size": 18315868,
-    "entries": 19403,
-    "note": "v2.7.1.71: all 18579 decompiled classes (0 fail), 720 decoded XML, resources.arsc dump, manifest+provenance",
-    "drive_id": "1desrbwTRuR33dk2Pm1V6oGiOGHbIyly2",
-    "drive_url": "https://drive.google.com/file/d/1desrbwTRuR33dk2Pm1V6oGiOGHbIyly2/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md",
-    "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-FULL-SOURCE-2.7.1.71-42d945b-1-code.zip",
-    "in_git": true
-   },
-   "v1_raw": {
-    "name": "PARDIK-APK-FULL-SOURCE-2.7.1.71-42d945b-2-raw.zip",
-    "sha256": "4843a6ce31a2d512b9798b89b77e4aea8703606a7ac8ccee1bf01939a6ed73e8",
-    "size": 49997976,
-    "entries": 1573,
-    "note": "v2.7.1.71: raw APK contents byte-for-byte (dex, arsc, manifest, res, assets, lib, META-INF) (Drive only: byte-identical to the owner's original APK)",
-    "drive_id": "1CyYlEsreov9FSTTjrwQlZlmiGvldSLEh",
-    "drive_url": "https://drive.google.com/file/d/1CyYlEsreov9FSTTjrwQlZlmiGvldSLEh/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md",
-    "in_git": false
-   },
-   "diff": {
-    "name": "PARDIK-APK-DIFF-2.7.1.71-vs-2.7.2.06-42d945b.zip",
-    "sha256": "fa9f83866ed68d7eced34c8957bc90603bf18d5c7b4191b1fc0548b2e39d903e",
-    "size": 1029499,
-    "entries": 56,
-    "note": "v1 vs v2: classes added 5155 / removed 409 / changed 5115 (app changed 591), app_diff.patch 46159 lines, res+string diffs, extraction scripts, both reports",
-    "drive_id": "1xMn79GizqEvc1TcIAA-_W5312FqfiIpe",
-    "drive_url": "https://drive.google.com/file/d/1xMn79GizqEvc1TcIAA-_W5312FqfiIpe/view",
-    "readme": "analysis/APK_FULL_SOURCE_README.md",
-    "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-DIFF-2.7.1.71-vs-2.7.2.06-42d945b.zip",
-    "in_git": true
-   }
+  "portable": {
+    "name": "PARDIK-IPTV-PORTABLE-2.7.2.06-2d2e259.zip",
+    "commit": "2d2e259",
+    "sha256": "d0005a9ddb5120911ef9917f3eff11ce7400b5adb1e6743613c062010621a959",
+    "size": 99706329,
+    "entries": 953,
+    "note": "self-contained Windows build: bundled CPython, ffmpeg.exe, VLC, app, assets, installers and launchers - no installation needed",
+    "drive_id": "1Fl5oUI2O07vv-iINL0HIIK2ivpUJve9s",
+    "drive_url": "https://drive.google.com/file/d/1Fl5oUI2O07vv-iINL0HIIK2ivpUJve9s/view",
+    "url": "https://drive.google.com/file/d/1Fl5oUI2O07vv-iINL0HIIK2ivpUJve9s/view",
+    "in_git": false,
+    "in_git_reason": "99.7 MB - at GitHub's 100 MB single-file limit"
   },
-  "storage": "code + diff bundles are committed to dist/ and also on Drive; raw bundles are Drive-only"
- },
- "defect_register": "analysis/DEFECTS_R39.md",
- "round39_fixes": "A1-A6 live source ordering + the \"auto\" label root cause, B1-B3 mscore handshake gating, C5/C8/C8c/C9 endpoints, D dropped GetSettings fields, E1-E2 player UX, F1-F6 VOD/record",
- "removed_entries": "lite (superseded by portable; failed in the field) and apk_source (superseded by apk_full_source); both zips deleted from dist/, both Drive copies trashed"
+  "commit": "2d2e259",
+  "source": {
+    "name": "PARDIK-SOURCE-2d2e259.zip",
+    "commit": "2d2e259",
+    "sha256": "51e2281f00505c4e55a1fb98317c7dcf8669b01350cae04412764bafcb79bda8",
+    "size": 12582166,
+    "entries": 536,
+    "note": "program source for review: app, app_assets, install, tools, launchers, READMEs, reports, PLUS (round 43 G13) DEFECTS_R39.md, the mock head-end and smoke/{test_ws.py,test_picker.js,smoke.js,package.json} with TESTING.txt; node_modules excluded as regenerable",
+    "drive_id": "1_GMH-TkD10Ev0V-I3Ckpl4lk0QHXGRo8",
+    "drive_url": "https://drive.google.com/file/d/1_GMH-TkD10Ev0V-I3Ckpl4lk0QHXGRo8/view",
+    "url": "https://drive.google.com/file/d/1_GMH-TkD10Ev0V-I3Ckpl4lk0QHXGRo8/view",
+    "in_git": false
+  },
+  "apk_full_source": {
+    "commit": "42d945b",
+    "apk_v2_sha256": "0d3913303f4e5b333e618e02b5fe89df1f1c45131eee7ffebc8d1a6d1609bc84",
+    "apk_v1_sha256": "349e1dcea7c3eafdc5f9ac31e88ab45c9958c2d0a33b97c6877e1f5d849e408d",
+    "signer_cert_sha256": "91c2529d2ddf46f7501e1bb90f7d8edc9fe9ded0ea9491f10083aaebad98a982",
+    "files": {
+      "v2_code": {
+        "name": "PARDIK-APK-FULL-SOURCE-2.7.2.06-42d945b-1-code.zip",
+        "sha256": "27ddee0b65c987799c807116c14da3a5b6ce2555c7fb9552d5350a4045a3d235",
+        "size": 22854453,
+        "entries": 24207,
+        "note": "v2.7.2.06: all 23325 decompiled classes (0 fail), 778 decoded XML, resources.arsc dump, manifest+provenance",
+        "drive_id": "1p_p_OHuzenfEA-QfVDOzMpGCXQYk_Jo5",
+        "drive_url": "https://drive.google.com/file/d/1p_p_OHuzenfEA-QfVDOzMpGCXQYk_Jo5/view",
+        "readme": "analysis/APK_FULL_SOURCE_README.md",
+        "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-FULL-SOURCE-2.7.2.06-42d945b-1-code.zip",
+        "in_git": true
+      },
+      "v2_raw": {
+        "name": "PARDIK-APK-FULL-SOURCE-2.7.2.06-42d945b-2-raw.zip",
+        "sha256": "f4abb97509378de12cdbb8aafe64a9dc8561c7628346c29f6bbb46fced555dab",
+        "size": 54366096,
+        "entries": 1908,
+        "note": "v2.7.2.06: raw APK contents byte-for-byte (dex, arsc, manifest, res, assets, lib, META-INF) (Drive only: byte-identical to the owner's original APK)",
+        "drive_id": "1yF0TXFDcQO6oh2G0QV28jDRUForIw_hL",
+        "drive_url": "https://drive.google.com/file/d/1yF0TXFDcQO6oh2G0QV28jDRUForIw_hL/view",
+        "readme": "analysis/APK_FULL_SOURCE_README.md",
+        "in_git": false
+      },
+      "v1_code": {
+        "name": "PARDIK-APK-FULL-SOURCE-2.7.1.71-42d945b-1-code.zip",
+        "sha256": "0e7c2687c06cb63433fe51c1d2fe90ee85f2ef3243c4afcf170150d628c509b4",
+        "size": 18315868,
+        "entries": 19403,
+        "note": "v2.7.1.71: all 18579 decompiled classes (0 fail), 720 decoded XML, resources.arsc dump, manifest+provenance",
+        "drive_id": "1desrbwTRuR33dk2Pm1V6oGiOGHbIyly2",
+        "drive_url": "https://drive.google.com/file/d/1desrbwTRuR33dk2Pm1V6oGiOGHbIyly2/view",
+        "readme": "analysis/APK_FULL_SOURCE_README.md",
+        "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-FULL-SOURCE-2.7.1.71-42d945b-1-code.zip",
+        "in_git": true
+      },
+      "v1_raw": {
+        "name": "PARDIK-APK-FULL-SOURCE-2.7.1.71-42d945b-2-raw.zip",
+        "sha256": "4843a6ce31a2d512b9798b89b77e4aea8703606a7ac8ccee1bf01939a6ed73e8",
+        "size": 49997976,
+        "entries": 1573,
+        "note": "v2.7.1.71: raw APK contents byte-for-byte (dex, arsc, manifest, res, assets, lib, META-INF) (Drive only: byte-identical to the owner's original APK)",
+        "drive_id": "1CyYlEsreov9FSTTjrwQlZlmiGvldSLEh",
+        "drive_url": "https://drive.google.com/file/d/1CyYlEsreov9FSTTjrwQlZlmiGvldSLEh/view",
+        "readme": "analysis/APK_FULL_SOURCE_README.md",
+        "in_git": false
+      },
+      "diff": {
+        "name": "PARDIK-APK-DIFF-2.7.1.71-vs-2.7.2.06-42d945b.zip",
+        "sha256": "fa9f83866ed68d7eced34c8957bc90603bf18d5c7b4191b1fc0548b2e39d903e",
+        "size": 1029499,
+        "entries": 56,
+        "note": "v1 vs v2: classes added 5155 / removed 409 / changed 5115 (app changed 591), app_diff.patch 46159 lines, res+string diffs, extraction scripts, both reports",
+        "drive_id": "1xMn79GizqEvc1TcIAA-_W5312FqfiIpe",
+        "drive_url": "https://drive.google.com/file/d/1xMn79GizqEvc1TcIAA-_W5312FqfiIpe/view",
+        "readme": "analysis/APK_FULL_SOURCE_README.md",
+        "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-DIFF-2.7.1.71-vs-2.7.2.06-42d945b.zip",
+        "in_git": true
+      }
+    },
+    "storage": "code + diff bundles are committed to dist/ and also on Drive; raw bundles are Drive-only"
+  },
+  "defect_register": "analysis/DEFECTS_R39.md (517 lines; sections A-G, each item citing the decompiled class/line and our file:line)",
+  "round39_fixes": "A1-A6 live source ordering + the \"auto\" label root cause, B1-B3 mscore handshake gating, C5/C8/C8c/C9 endpoints, D dropped GetSettings fields, E1-E2 player UX, F1-F6 VOD/record",
+  "removed_entries": "lite (superseded by portable; failed in the field) and apk_source (superseded by apk_full_source); both zips deleted from dist/, both Drive copies trashed. Round 43: PARDIK-IPTV-PORTABLE-2.7.2.06-4363c81.zip (Drive 1_7HNTrAMppyhy3c-4Gi9VOhT13EESpbm) and PARDIK-SOURCE-4363c81.zip (Drive 1Hj-JnY76gEtFdICq7fUJQYK8hdQO4i2p) trashed, superseded by the 2d2e259 builds.",
+  "round43_fixes": "G1-G6 query-parameter shapes reconciled with the decompiled call sites (GetAdvImage languageCode + a census of all 13 type values; apk/getClientBackgroundVideos, apk/getWeatherDays, GetSubtitleStyle and GetHotel stop sending parameters the APK never sends; GetHotel gains typeId; GetMusicList stops hardcoding languageType=0 and uses getSelectLanguage(), whose default is 1). G7-G12 the head-end remote-control WebSockets, which were inert: ack with WebSocketSendDataBean{200,201,8688} on open and after every frame; the room socket parses VolWebSocketBean{mute} instead of the program socket's schema; WebSocketRecvDataBean.type is a String and pings are answered with a PONG frame; dealPrgData implemented in full and bridged to the browser through GET /api/ws/events plus a 1.2 s poller; the handshake over-read no longer discards the first frame pushed after the upgrade; an explicit volume now clears mute. G13 the source bundle ships the register, the mock head-end and the test harness, and both harnesses resolve the repository and the flat bundle layout. Tests: test_ws.py 58 assertions, test_picker.js 35, both also run from inside the built bundle; smoke.js unchanged at its 6 environmental errors.",
+  "round43_method_corrections": "Two audit methods were found to be unsound and were corrected. (1) The 'zero call sites' test only matched getUrl(\"Tag\"); the APK also builds tags by concatenation - getUrl(\"GetWelcomWord?mac=\" + mac) at WelcomeStyleOtherActivity:332-338 - so all 13 previously rejected tags were re-tested with a substring scan on BOTH versions. Still zero references, so the section C rejections stand. (2) A parameter census taken over a fixed text tail after getUrl(...) bleeds into the next statement and cannot see dict-built parameters: it flagged 19 tags, most of them artifacts. Every item in section G was confirmed by reading both sides in full."
 }
