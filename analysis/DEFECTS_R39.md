@@ -1191,3 +1191,145 @@ impossible and the diff unreviewable, so the gate was chosen over the excision:
 the traffic and the menu are the parts the resident actually pays for, and both
 are now zero. If a hotel-mode-free fork is ever wanted, `HOTEL_ONLY` and
 `HOTEL_TILES` are the complete inventory of what to cut.
+
+
+## K. Round 47, second part — Tier C built: `MODE=slim`
+
+Section J measured three ways to make the program lighter and applied only the
+one that cost nothing (L1/L2). The user asked for the big one, so it was built.
+
+### K1. What ships and what does not
+
+`MODE=slim` is the portable staging path with one line removed: `cp -r vendor/vlc`.
+
+| | portable | slim |
+| --- | --- | --- |
+| download | 99,720,775 B | **45,804,125 B (-54%)** |
+| entries | 953 | **583** (-370, all of them VLC) |
+| `runtime/python` | shipped | **shipped** |
+| `tools/ffmpeg.exe` | shipped | **shipped** |
+| `tools/vlc` (121.26 MB unpacked) | shipped | **not shipped** |
+
+Keeping python and ffmpeg is the whole difference from `MODE=lite`, which shipped
+**no runtime at all** on the assumption that an earlier portable folder or the
+updater's `%LOCALAPPDATA%` copy was already on the machine — and failed in the
+field for exactly that reason. A slim bundle boots on a clean Windows install.
+
+### K2. Why dropping only VLC is defensible
+
+The app never required a *bundled* VLC. `find_vlc()` searches, in order,
+`IPTV_VLC`, the portable self-heal directory `FF_DIR/vlc` (and its subfolders,
+which is where an unpacked `vlc-3.0.21/` lands), every reuse root's `tools/vlc`,
+and then `%ProgramFiles%\VideoLAN\VLC\vlc.exe`, `%ProgramFiles(x86)%` and
+`%LOCALAPPDATA%`. And `ensure_vlc()` was already a complete self-heal: it lists
+`get.videolan.org/vlc/last/win64/`, falls back to the pinned
+`VLC_PINNED = vlc-3.0.21-win64.zip` (the field's own 3.0 line), streams to
+`FF_DIR/vlc-portable.zip.tmp`, extracts, walks for `vlc.exe`, and then **verifies
+its own work** by calling `find_vlc()` before reporting `done`. No installer, no
+administrator rights.
+
+`launch.ps1` was checked rather than assumed: its only reference to the bundled
+VLC is an `Unblock-File` loop guarded by `if ($f -and (Test-Path $f))`, so a
+missing `tools\vlc\vlc.exe` is skipped, not fatal. Python is required and
+self-bootstraps via `bootstrap_runtime.ps1`; ffmpeg degrades to a logged warning.
+
+### K3. The one real gap this exposed, and its fix
+
+The self-heal was reachable **only** from a button. `ensure_vlc()` had exactly one
+caller, the `POST /api/vlc/ensure` route behind the decode-failure panel's install
+button, while every automatic hand-off in the page is gated on
+`S.config.vlc_installed` (`app.js:2438`, `:2645`). So on a slim build with no
+installed VLC, a channel MSE cannot decode showed an error panel and waited for
+the resident to diagnose it — and `play_with_vlc()` answered a bare
+`{"ok": false, "reason": "not_installed"}` without starting anything.
+
+Being asked to hand a stream to VLC **is** the consent to go and get one, so
+`play_with_vlc()` now starts `ensure_vlc("external player asked")` on that path
+and returns its state alongside `not_installed`. Gated on `and url`, because an
+empty url must not trigger a 121 MB download. The existing
+`ok`/`installed`/`reason` contract is unchanged — `test_p1_vlc_dedupe.py` still
+asserts it, now with `ensure_vlc()` **spied** so a unit test can never start a
+real download, plus two new checks: the self-heal starts and reports state, and an
+empty url does not. **29 / 0** (was 27).
+
+### K4. What the bundle says about itself
+
+Two things ship inside it, because a 54% smaller download must not be mistaken for
+a free one:
+
+- `README-SLIM-FA.md` — what was removed, where VLC comes from, how to disable the
+  fetch (`IPTV_VLC_FETCH=0`), how to verify `SHA256SUMS.txt`, and the warning below.
+- a corrected `PORTABLE.bat` banner. The shared launcher promises "FFmpeg and VLC
+  are ALL bundled inside — nothing downloads, nothing installs, no internet is
+  needed at any point", which for this flavour is false twice over.
+
+**The warning, stated plainly:** if the LAN has no internet *and* the box has no
+installed VLC, there is no VLC fallback. That is not a theoretical caveat —
+`launch.ps1` records a field proof from 2026-11-23 in which **the bundled VLC
+played the live channel while python/ffmpeg received 0 bytes**, because Windows had
+granted VLC a firewall allowance it never granted our executables. On a machine
+where the multicast firewall rules were never registered (UAC declined), VLC may be
+the only path that works. The slim build is the right choice where VLC is installed
+or the LAN has internet; otherwise keep the portable one.
+
+A first attempt at the banner used a line-wise `sed`, which replaced the middle
+line and left the sentence still claiming that no internet is needed — precisely the
+promise a slim build must not make. The whole three-line sentence is now rewritten,
+and the script **warns** if the anchor text ever drifts instead of silently shipping
+a stale banner.
+
+### K5. Verification
+
+Built, then extracted and run from its own tree rather than trusted from the build
+log:
+
+| check | result |
+| --- | --- |
+| `unzip -t` | OK |
+| `tools/vlc` entries / any `vlc.exe` | **0 / 0** |
+| `runtime/python/python.exe`, `tools/ffmpeg.exe` | both present |
+| `slim.flag`, `portable.flag`, `mode.txt` | `slim`, `portable`, `slim` |
+| `SHA256SUMS.txt` mentions vlc | **0 lines** |
+| `build_info.json` | `{"commit": "90ac7eb", "date": "20261202-2158"}` |
+| L1/L2 markers in the bundle's own `app/web/app.js` | 8 |
+| `ensure_vlc("external player asked")` in the bundle's own `iptv_backend.py` | 1 |
+| **its own backend**, run from the extracted tree | `vlc_installed=false`, `vlc_fetch.enabled=true`, `/api/vlc/status` answers, `mode=residential`, page serves with `HOTEL_ONLY` |
+| `test_p1_vlc_dedupe.py` | **29 / 0** |
+
+`ffmpeg` reported **false** in that run and that is a sandbox artefact, not a slim
+defect: `find_ffmpeg()` proves a candidate by running `-version`, and the bundled
+`tools/ffmpeg.exe` is a Windows PE that cannot execute on Linux. It is the same file
+the portable bundle ships.
+
+### K6. Two things the reset cost, and how they were recovered
+
+The sandbox was re-cloned mid-round: HEAD sat on the `6220c9c` base with **one**
+tracked file, and `analysis/`, `tools/`, `windows_app/` and `.gitignore` were all
+untracked. Recovery was `git fetch` + `git reset --mixed FETCH_HEAD` back to
+`4fab8be`, then the 18 tracked deletions (`analysis/out/*`, `dist/MANIFEST.json`
+and the three APK evidence zips) restored with
+`git checkout -- $(git ls-files -d)` — **not** `git checkout -- .`, which would have
+discarded this round's three uncommitted edits. `vendor/` was refetched with
+`tools/fetch_portable_deps.sh`.
+
+That surfaced a second, quieter gap: `fetch_portable_deps.sh` only ever provides
+`vendor/ffmpeg.exe`. The Linux `vendor/ffmpeg` the whole media-dependent test suite
+runs on was placed by hand in an earlier round, so the reset removed it and the
+script did not put it back. It was re-fetched from the sha256-verified
+`imageio_ffmpeg-0.4.9-py3-none-manylinux2010_x86_64.whl` (ffmpeg 4.2.2, the same
+version the Windows build carries) so the workspace is whole again.
+
+Also caught: `.gitignore` had `!dist/*.zip` (H9 un-ignores every zip in `dist/`)
+with re-ignore rules for only the portable and source outputs, so the new
+`dist/PARDIK-IPTV-SLIM-*.zip` showed up as untracked and a `git add -A` would have
+committed 45.8 MB. The pattern is added, and the redundant `PORTABLE-LITE` variant
+was not, since `PORTABLE-*` already matches it.
+
+### K7. Not done
+
+The ~30 MB VLC **plugin** prune (Tier B) is still unapplied, for the reason given in
+J5: the binaries are Windows PE and cannot be functionally tested here, and a
+name-based filter that looked safe caught `libwasapi` — the Windows audio output.
+In a slim bundle the question is moot anyway, since VLC is not shipped. It only
+matters for the portable bundle, and it needs one MPEG-2/AC3 channel played on the
+field box before anyone trusts it.

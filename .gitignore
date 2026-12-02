@@ -34,6 +34,11 @@ vendor/
 # code/diff bundles above stay tracked - they are the evidence the register cites.
 dist/PARDIK-IPTV-PORTABLE-*.zip
 dist/PARDIK-SOURCE-*.zip
+# Round 47 added a third Drive-only build output: MODE=slim, the portable bundle
+# minus tools\vlc (45.8 MB against the full bundle's 99.7 MB). Same rule as the
+# two above - the !dist/*.zip un-ignore would otherwise let a `git add -A` after
+# a build commit it, and MANIFEST.json records it as in_git:false.
+dist/PARDIK-IPTV-SLIM-*.zip
 analysis/out/dex_strings.txt
 analysis/res_decoded/public.xml
 analysis/res_decoded/values-strings.xml
