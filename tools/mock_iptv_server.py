@@ -524,6 +524,7 @@ class H(BaseHTTPRequestHandler):
             # RELATIVE path returned here + timeshiftServerIp:timeshiftServerPort
             return self._j([{"id": 7, "liveId": int(q.get("liveId", ["3"])[0]),
                              "name": "ضبط شبانه", "url": "rec/2026/11/18/0003.ts",
+                             "bgImg": "rec/img/0003.jpg",
                              "startTime": NOW() // 1000 - 3600,
                              "endTime": NOW() // 1000}])
         if p == "/iptv2/manager/GetSettings":
@@ -559,11 +560,38 @@ class H(BaseHTTPRequestHandler):
             tid = q.get("typeId", [None])[0]
             return self._j(VOD.get(int(tid), VOD[1]) if tid else VOD[1])
         if p == "/iptv2/manager/GetVodUrl":
-            return self._j({"url": VOD[1][0]["url"]})
+            # F6 fixture: GetVodUrl answers a LIST of VodVideoBean
+            # {id, number, url, videoName, vodId} - VodDetailActivity$4
+            # .convertResponse() casts the body to List<VodVideoBean>, and
+            # selectOrPlay() shows the number dialog when there is more than one.
+            vid = q.get("vodId", ["1"])[0]
+            base = VOD[1][0]["url"]
+            if str(vid) == "2":     # a multi-episode title
+                return self._j([{"id": 21, "number": 2, "vodId": 2,
+                                 "videoName": "قسمت دوم", "url": base},
+                                {"id": 20, "number": 1, "vodId": 2,
+                                 "videoName": "قسمت اول", "url": base}])
+            if str(vid) == "3":     # a title with no playable file at all
+                return self._j([])
+            return self._j([{"id": 10, "number": 1, "vodId": 1,
+                             "videoName": "فیلم نمونه", "url": base}])
         if p == "/iptv2/manager/AddVodRecord":
-            return self._j({"status": 200})
+            # F1 fixture: echo what the client sent, so a test can assert that
+            # clientId is the Client bean's id (VodPlayerActivity:492) and not
+            # the MAC address.
+            return self._j({"status": 200,
+                            "clientId": q.get("clientId", [""])[0],
+                            "vodName": q.get("vodName", [""])[0],
+                            "duration": q.get("duration", [""])[0]})
         if p == "/iptv2/manager/UpdateVodClickRate":
             return self._j({"status": 200})
+        if p == "/iptv2/manager/AddConsume":
+            # VodDetailActivity.payForPlay():363 -> ?mac=&consumeId={id}&typeId=2
+            return self._j({"status": 200,
+                            "consumeId": q.get("consumeId", [""])[0],
+                            "typeId": q.get("typeId", [""])[0]})
+        if p == "/iptv2/manager/GetConsume":
+            return self._j([{"id": 5, "name": "پشتیبانی", "price": 1000}])
         if p == "/iptv2/manager/GetAdvImage":
             t = q.get("type", ["0"])[0]
             # type 3 = the image shown in the live player (random pick client-side)

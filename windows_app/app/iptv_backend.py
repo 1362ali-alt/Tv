@@ -596,9 +596,24 @@ class Api(object):
     def get_vod_url(self, vod_id):
         return api_get("GetVodUrl", {"vodId": vod_id})
 
+    def client_id(self):
+        """F1 (round 39): AddVodRecord sends
+        BaseApplication.getInstance().getClient().getId() - the Client bean's
+        id, NOT the MAC (VodPlayerActivity:492-501). GetClient / GetRoomInfo
+        answers are kept in CONNECTION.client. Fall back to the MAC only when
+        the head-end never published an id, so the record stays attributable."""
+        try:
+            c = getattr(CONNECTION, "client", None) or {}
+            v = c.get("id") if isinstance(c, dict) else None
+            if v not in (None, ""):
+                return str(v)
+        except Exception:
+            pass
+        return self.mac()
+
     def add_vod_record(self, vod_name, duration):
         return api_get("AddVodRecord", {
-            "clientId": self.mac(), "vodName": vod_name, "duration": duration})
+            "clientId": self.client_id(), "vodName": vod_name, "duration": duration})
 
     def update_vod_click(self, vod_id):
         return api_get("UpdateVodClickRate", {"vodId": vod_id})
@@ -791,6 +806,10 @@ PARAM_ALIAS = {
     "wakeupTime": "wakeup_time",
     "orderId": "order_id",
     "roomNumber": "room_number",
+    # F2 (round 39): AddVodRecord's own query keys (VodPlayerActivity:494-501)
+    "vodName": "vod_name",
+    "consumeId": "consume_id",
+    "duration": "duration",
 }
 
 # --------------------------------------------------------------------------- #
@@ -3387,20 +3406,21 @@ def classify(url):
     return "http"
 
 
-def rec_url(item):
-    """C9 (round 39): RecPlayerActivity.playRecProg():307 builds a recorded /
-    timeshift programme URL as
+def ts_url(rel):
+    """C9/F3 (round 39): absolute URL on the head-end's timeshift server.
 
         "http://" + Settings.timeshiftServerIp + ":" + timeshiftServerPort
-                  + "/" + RecordType.getUrl()
+                  + "/" + <relative path from the bean>
 
+    The APK builds this twice from the same pair of settings:
+      RecPlayerActivity.playRecProg():307   -> RecordType.getUrl()   (playback)
+      RecRecordListAdapter.convert():20-25  -> RecordType.getBgImg() (cover art,
+      StyleThreeProgramRecAdapter:10-11        loaded by Glide)
     The port used to probe a list of guessed path templates instead
     (TS_PATH_CANDIDATES); the head-end already publishes host and port in
     GetSettings, so build it the way the APK does and keep the probe only as
     the fallback for deployments that publish nothing."""
-    if not isinstance(item, dict):
-        return ""
-    rel = str(item.get("url") or "").strip()
+    rel = str(rel or "").strip()
     if not rel:
         return ""
     if rel.startswith(("http://", "https://", "rtsp://", "udp://", "rtp://")):
@@ -3419,14 +3439,27 @@ def rec_url(item):
     return "http://%s:%d/%s" % (ip, port, rel.lstrip("/"))
 
 
+def rec_url(item):
+    """Play URL of a recorded / timeshift programme (RecordType.url)."""
+    if not isinstance(item, dict):
+        return ""
+    return ts_url(item.get("url"))
+
+
 def enrich_rec(res):
-    """Attach playUrl (rec_url) to every bean of a GetRecTV / GetRecProgram /
-    GetEpgRecProgram answer so the UI can play records without guessing."""
+    """Attach playUrl (RecordType.url) and bgImgUrl (RecordType.bgImg) to every
+    bean of a GetRecTV / GetRecProgram / GetEpgRecProgram answer, both built
+    from the head-end's own timeshiftServerIp:Port, so the UI can play records
+    and show their cover art without guessing."""
     if isinstance(res, dict):
         if res.get("url") and not res.get("playUrl"):
             u = rec_url(res)
             if u:
                 res["playUrl"] = u
+        if res.get("bgImg") and not res.get("bgImgUrl"):
+            b = ts_url(res.get("bgImg"))
+            if b:
+                res["bgImgUrl"] = b
         for v in list(res.values()):
             if isinstance(v, (dict, list)):
                 enrich_rec(v)
@@ -4096,14 +4129,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(set_autostart(bool(data.get("enabled"))))
         if u.path == "/api/post":
             ep = data.pop("ep", "")
-            data = {PARAM_ALIAS.get(k, k): v for k, v in data.items()}
-            try:
-                fn = getattr(API, ep, None)
-                if fn is None:
-                    return self._json({"error": "unknown"}, 404)
-                return self._json(fn(**data))
-            except Exception as e:
-                return self._json({"error": str(e)}, 502)
+            # F1c (round 39): this route resolved ANY Api attribute, so
+            # ?ep=mac / ep=_m were callable from the page. Same allow-list as
+            # /api/call now: get_<ep> first, then an API_WRITE_EPS member.
+            st, payload = dispatch_api_call(ep, data)
+            return self._json(payload, st)
         return self._send(404, b'{"error":"not found"}')
 
     # ---- static / images ----

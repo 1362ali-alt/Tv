@@ -23,11 +23,16 @@ function lift(name) {
   throw new Error("unbalanced braces in " + name);
 }
 
-const LIFTED = ["beanSources", "classify", "pickSourceAll", "pickSource"].map(lift);
+const LIFTED = ["beanSources", "classify", "pickSourceAll", "pickSource",
+  /* F5: the VOD bean field mapping and the name/language helper it needs */
+  "nm", "vodName", "vodPoster", "vodSynopsis", "vodRuntime", "vodPrice"].map(lift);
 /* eslint-disable no-new-func */
+const S0 = { lang: "fa", config: { ffmpeg: true,
+  settings: { server_ip: "10.21.0.10", rtsp_port: 554, select_language_flag: 1 } },
+  serverSettings: { symbol: "$" }, settings: { symbol: "$" } };
 const mod = new Function("S", LIFTED.join("\n\n") +
-  "\nreturn { beanSources, classify, pickSourceAll, pickSource };")(
-  { config: { ffmpeg: true, settings: { server_ip: "10.21.0.10", rtsp_port: 554 } } });
+  "\nreturn { beanSources, classify, pickSourceAll, pickSource, nm," +
+  " vodName, vodPoster, vodSynopsis, vodRuntime, vodPrice };")(S0);
 
 const MC = { name: "IRIB TV3", number: 3, url: "udp://@224.3.0.1:10001",
              hlsUrl: "http://10.21.0.10:8030/iptv2/live/3/index.m3u8",
@@ -35,7 +40,11 @@ const MC = { name: "IRIB TV3", number: 3, url: "udp://@224.3.0.1:10001",
 const RT = { name: "RTSP ch", number: 7, url: "", hlsUrl: "",
              httpUrl: "http://10.21.0.10:8030/iptv2/live/7.ts",
              rtspUrl: "rtsp://10.21.0.10:554/live/7.sdp" };
-const S = { config: { ffmpeg: true, settings: { server_ip: "10.21.0.10", rtsp_port: 554 } } };
+/* ONE state object, shared with the lifted module. (The first draft of this
+   harness built a second, separate `S` for the test body, so mutations like
+   S.config.multicast never reached the code under test and the
+   "fresh=undefined falls back to S.config" case passed for the wrong reason.) */
+const S = S0;
 const pick = (item, fresh) => mod.pickSourceAll(item, fresh);
 
 const CASES = [
@@ -113,5 +122,75 @@ for (const [needle, why] of [
   if (src.indexOf(needle) === -1) bad(why + ' (missing "' + needle + '")'); else ok(why);
 }
 
-console.log(fail ? "\n=== " + fail + " FAILURE(S) ===" : "\n=== ALL PICKER TESTS PASS ===");
+/* ---------------- F5: VOD bean field mapping ---------------- */
+/* bean/VideoPosterBean.java publishes name, name_1, posterImage,
+   introduction, screenTime, director, actors, area, year, language, typeName,
+   keyword, price, id, typeId, clickRate. The port used to ask for videoName,
+   imagePath/cover/icon/poster, synopsis/description and duration - none of
+   which exist - so every VOD caption, poster, title, synopsis and runtime was
+   blank against a real head-end. */
+const BEAN = { id: 12, name: "نام فارسی", name_1: "English Name",
+  posterImage: "vod/poster12.jpg", introduction: "خلاصهٔ فیلم",
+  screenTime: "1:42:00", director: "کارگردان", actors: "بازیگر",
+  area: "ایران", year: "1403", language: "fa", typeName: "درام",
+  keyword: "k", price: 5000, typeId: 2, clickRate: 7, hd: true, hot: true,
+  offSale: false };
+S.lang = "fa"; S.config.settings.select_language_flag = 1; S.settings = { symbol: "$" };
+const F5 = [
+  ["F5 title from bean name (selectLanguage=1 -> getName())", mod.vodName(BEAN), "نام فارسی"],
+  ["F5 title from name_1 when selectLanguage=0", (S.config.settings.select_language_flag = 0,
+    mod.vodName(BEAN)), "English Name"],
+  ["F5 poster from posterImage", mod.vodPoster(BEAN), "vod/poster12.jpg"],
+  ["F5 synopsis from introduction", mod.vodSynopsis(BEAN), "خلاصهٔ فیلم"],
+  ["F5 runtime from screenTime", mod.vodRuntime(BEAN), "1:42:00"],
+  ["F5 price prefixed with Settings.getSymbol()", mod.vodPrice(BEAN), "$5000"],
+  /* the synthetic items this UI builds itself must keep working */
+  ["F5 synthetic item still reads videoName", mod.vodName({ videoName: "برنامهٔ EPG" }), "برنامهٔ EPG"],
+  ["F5 synthetic item still reads duration", mod.vodRuntime({ duration: "00:30" }), "00:30"],
+  ["F5 legacy imagePath still accepted as a fallback", mod.vodPoster({ imagePath: "a.jpg" }), "a.jpg"],
+  ["F5 no price -> empty string (not \"undefined\")", mod.vodPrice({ id: 1 }), ""],
+];
+S.config.settings.select_language_flag = 1;
+for (const [label, got, want] of F5) {
+  if (got !== want) bad(label + "\n       got " + JSON.stringify(got) + " want " + JSON.stringify(want));
+  else ok(label + "  -> " + JSON.stringify(got));
+}
+/* the shipped source must no longer read the non-existent bean fields */
+/* The DOM assignments must go through the helpers. Note the needles name the
+   ASSIGNMENT, not the bare field list: vodSynopsis() legitimately still offers
+   v.synopsis/v.description as fallbacks for this UI's own synthetic items. */
+for (const dead of ['$("#vd-title").textContent = v.videoName',
+                    "const cover = v.imagePath || v.cover",
+                    '$("#vd-syn").textContent = v.synopsis',
+                    '$("#vd-dur").textContent = v.duration',
+                    '$("#vd-price").textContent = v.price != null ? v.price : ""']) {
+  if (src.indexOf(dead) !== -1) bad("app.js still assigns a non-bean field: " + dead);
+}
+for (const live of ['$("#vd-title").textContent = vodName(v)',
+                    "const cover = vodPoster(v)",
+                    '$("#vd-syn").textContent = vodSynopsis(v)',
+                    '$("#vd-dur").textContent = vodRuntime(v)',
+                    '$("#vd-price").textContent = vodPrice(v)']) {
+  if (src.indexOf(live) === -1) bad("app.js is missing the helper assignment: " + live);
+}
+ok("the VOD detail panel reads VideoPosterBean through the vod*() helpers");
+
+/* ---------------- F6: the VOD play URL is actually resolved ---------------- */
+/* VideoPosterBean has no url field; the APK asks GetVodUrl?vodId= and plays a
+   VodVideoBean from the returned list. The port handed the poster bean to
+   startPlayer(), so no VOD item ever had a source. */
+for (const [needle, why] of [
+  ["async function playVod(v)", "F6 playVod() exists"],
+  ['await apiGet("vod_url", { vodId: id })', "F6 it calls GetVodUrl?vodId= (playVodVideoData:373)"],
+  ["list.filter(b => b && beanSources(b).length)", "F6 unplayable beans are dropped"],
+  ["startPlayer(\"vod\", list[0], list)", "F6 the first episode plays and the list becomes the side list"],
+  ["if (sl && sl.hidden) toggleSideList()", "F6 multi-episode titles open the chooser (selectOrPlay:382)"],
+  ["playVod(v);", "F6 the play button goes through playVod(), not startPlayer(posterBean)"],
+]) {
+  if (src.indexOf(needle) === -1) bad(why + ' (missing "' + needle + '")'); else ok(why);
+}
+if (src.indexOf("startPlayer(\"vod\", v);\n  };") !== -1)
+  bad("the play button still hands the poster bean to startPlayer()");
+
+console.log(fail ? "\n=== " + fail + " FAILURE(S) ===" : "\n=== ALL ROUND-39 TESTS PASS ===");
 process.exit(fail ? 1 : 0);

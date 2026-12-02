@@ -236,3 +236,83 @@ entirely and the reason is logged.
 change (verified by stashing the three edited files and re-running): all six
 are environmental — the sandbox has no `ffmpeg.exe`, so nothing can play.
 No regression.
+
+## F. VOD / recorded-programme audit (second pass, same method)
+
+The first pass covered live playback. This pass audited the VOD and record
+paths against `bean/VideoPosterBean`, `bean/VodVideoBean`, `bean/RecordType`,
+`VodDetailActivity`, `VodPlayerActivity`, `RecPlayerActivity` and the two
+record adapters.
+
+### F1 [H] `AddVodRecord` sent the MAC instead of the client id
+`VodPlayerActivity:492-501` builds
+`AddVodRecord?clientId={BaseApplication.getClient().getId()}&vodName=&duration=`.
+The port sent `clientId = Api.mac()`, so every watch record was attributed to a
+MAC string the head-end does not key its client table by. Added
+`Api.client_id()` (reads the stored `GetClient`/`GetRoomInfo` bean, falls back
+to the MAC only when the head-end publishes no id).
+
+### F1c [M] `/api/post` resolved arbitrary `Api` attributes
+`getattr(API, ep)` with no allow-list meant `ep=mac` and `ep=_m` were callable
+from the page — the same hole closed in `/api/call` (C8c). `/api/post` now goes
+through `dispatch_api_call()` too. Verified: `mac`/`_m`/`nope` → 404, while all
+five `ep` values the UI really posts (`update_vod_click`, `add_adv_history`,
+`add_food_order`, `add_goods_order`, `add_checkout_order`) still answer 200.
+
+### F2 [H] `AddVodRecord` was never called at all
+The port reported `UpdateVodClickRate` (the click counter) but never filed the
+watch record, so the head-end's per-room VOD history stayed empty. Added
+`reportVodWatch()` next to the existing `reportLiveWatch()`: armed by
+`startPlayer()` for `kind === "vod"`, fired from `onEnter()` when the player is
+left, reporting `vodName` + elapsed ms — the web equivalent of
+`myMediaPlayer.getCurrentPosition()`.
+
+### F3 [L] record cover art was not resolved
+The APK builds **two** URLs from `timeshiftServerIp:Port`: the play URL
+(`RecordType.getUrl()`, `RecPlayerActivity:307`) and the cover art
+(`RecordType.getBgImg()`, `RecRecordListAdapter.convert():20-25` and
+`StyleThreeProgramRecAdapter:10-11`, loaded with Glide). Only the first was
+ported. `rec_url()` was split into a shared `ts_url(rel)` and `enrich_rec()`
+now attaches `playUrl` **and** `bgImgUrl`.
+
+### F5 [H] the VOD screens read fields `VideoPosterBean` does not have
+The bean's getters are `name`, `name_1`, `posterImage`, `introduction`,
+`screenTime`, `director`, `actors`, `area`, `year`, `language`, `typeName`,
+`keyword`, `price`, `id`, `typeId`, `clickRate`. The port asked for `videoName`,
+`imagePath`/`cover`/`icon`/`poster`, `synopsis`/`description` and `duration` —
+**none of which exist** — so against a real head-end the grid caption, the
+poster, the detail title, the synopsis and the runtime were all blank. Added
+`vodName()` (through `nm()`, i.e. `getName()`/`getName_1()` per
+`IptvSP.getSelectLanguage()`, default 1), `vodPoster()`, `vodSynopsis()`,
+`vodRuntime()` and `vodPrice()` (prefixed with `Settings.getSymbol()` per
+`VodDetailActivity.initData():436` / `showSubmitDialog():407`). The old keys
+remain as fallbacks for the synthetic items this UI builds itself.
+
+### F6 [C] the VOD play URL was never resolved — no film could start
+`VideoPosterBean` carries **no url field**. The APK flow is
+`playVodVideoData(vodId)` → `GetVodUrl?vodId={id}` → `List<VodVideoBean>`
+`{id, number, url, videoName, vodId}` → `selectOrPlay():382` plays index 0 for
+a single episode, or shows the number dialog for several. The port handed the
+**poster bean** straight to `startPlayer("vod", v)`, so every VOD click reached
+the player with nothing to play. `Api.get_vod_url()` existed but had **zero
+callers in the UI**. Added `playVod(v)`: fetch the list, drop beans with no
+source, sort by `number`, play the first and pass the whole list as the
+player's side list, opening it immediately when there is more than one episode
+(the APK's number dialog, without inventing new chrome).
+
+### F4 / F7 — not defects (verified, do not "fix")
+- **`vodFreeMinutes`**: zero call sites outside `bean.Settings`. Dead field —
+  there is no trial-minute logic to port.
+- **`timeshiftDays` / `timeshiftHours`**: zero call sites. Dead.
+- **`timeshiftPlayIp` / `Port` / `Path` / `Protocol`**: zero call sites
+  (already recorded above). Dead.
+- **There is no pause-live timeshift feature in this APK.** `isTimeshift()` is
+  read only by another bean (`LiveProgEpgDataBean`); `getTsStartTime()`,
+  `isTimeshifting()` and `setTimeshifting()` have **zero** non-bean readers.
+  "Timeshift" here means recorded-programme playback only, which is what C9/F3
+  cover. Do not add a live-pause buffer on the strength of those field names.
+- **`tfPlayerFlag` vs `playerFlag`**: `VodDetailActivity.openPlayer():344`
+  chooses `VodPlayerIjkActivity` when `getTfPlayerFlag() == 1`, while live uses
+  `getPlayerFlag()`. Both are now stored (`_srv_tfPlayerFlag`) and surfaced in
+  `/api/config.server`; the port has one MSE/VLC player, so there is no second
+  activity to select — recorded, no code change.

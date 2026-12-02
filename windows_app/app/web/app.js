@@ -1961,6 +1961,8 @@ function classify(u) {
 function startPlayer(kind, item, list) {
   show("scr-player");
   S.playerCtx = { kind: kind, item: item, list: list || (kind === "live" ? S.channels : null), index: 0 };
+  /* F2: start (or hand over) the VOD watch record for this player session */
+  reportVodWatch(kind === "vod" ? item : null);
   if (kind === "live" && !item) {
     const idx = Math.max(0, S.channels.findIndex(c => c.id === S.config.settings.last_channel));
     S.playerCtx.index = idx; item = S.channels[idx];
@@ -2751,6 +2753,30 @@ function reportLiveWatch(nextItem) {
     ? { id: nextItem.id, startedAt: Date.now() } : null;
 }
 
+/* F2 (round 39): VodPlayerActivity:485-505 reports how far a film was watched
+   when the player is left -
+     AddVodRecord?clientId={Client.id}&vodName={name}&duration={ms}
+   with duration = myMediaPlayer.getCurrentPosition(). The port called
+   UpdateVodClickRate (the click counter) but NEVER AddVodRecord, so the
+   head-end's VOD watch history stayed empty for every room. Same shape as
+   reportLiveWatch() above: fire for the item being left, then track the next. */
+function reportVodWatch(nextItem) {
+  const w = S.vodWatch;
+  if (w && (!nextItem || nextItem !== w.item)) {
+    const ms = Math.max(0, Date.now() - w.startedAt);
+    if (w.name && ms > 0)
+      apiPost("/api/post", { ep: "add_vod_record", vodName: w.name, duration: ms })
+        .catch(() => {});
+  }
+  S.vodWatch = (S.playerCtx && S.playerCtx.kind === "vod" && nextItem)
+    ? { item: nextItem,
+        /* the APK reports exactly what it put in "vod_program_name":
+           getName() when getSelectLanguage()!=0, else getName_1() - i.e. nm() */
+        name: vodName(nextItem) || nextItem.videoName || nextItem.name || "",
+        startedAt: Date.now() }
+    : null;
+}
+
 /* ------------- v2.7.2.06: local apps (SettingAppShowActivity) ------------- */
 async function launchApp(name) {
   try {
@@ -2828,6 +2854,31 @@ async function openVod() {
     else { $("#vod-grid").innerHTML = ""; toast(t("vod_no_video", "فایلی موجود نیست")); }
   } catch (e) { toast(t("vod_loading_failed", "بارگیری ناموفق")); }
 }
+/* F5 (round 39): the VOD screens read field names that VideoPosterBean does
+   not publish. The bean's getters (verified in bean/VideoPosterBean.java) are
+   name, name_1, posterImage, introduction, screenTime, director, actors,
+   area, year, language, typeName, keyword, price, id, typeId, clickRate -
+   there is no videoName, no imagePath/cover/icon/poster, no
+   synopsis/description and no duration. Against a real head-end the grid
+   caption, the poster, the detail title, the synopsis and the runtime were
+   therefore ALL blank. The bean's own names now lead, and the old keys stay
+   as fallbacks for the synthetic items this UI builds itself (EPG/search
+   hits at openVodDetail's other call sites). */
+function vodName(v) { return nm(v) || (v && v.videoName) || ""; }
+function vodPoster(v) {
+  return (v && (v.posterImage || v.imagePath || v.cover || v.icon || v.poster)) || "";
+}
+function vodSynopsis(v) {
+  return (v && (v.introduction || v.synopsis || v.description)) || "";
+}
+function vodRuntime(v) { return (v && (v.screenTime || v.duration)) || ""; }
+/* VodDetailActivity.initData():436 + showSubmitDialog():407 - the price is
+   always shown prefixed with Settings.getSymbol(). */
+function vodPrice(v) {
+  if (!v || v.price == null || v.price === "") return "";
+  const sym = (S.settings || {}).symbol || "";
+  return sym + v.price;
+}
 async function loadVodGrid(typeId) {
   try {
     const list = (await apiGet("vod", { typeId: typeId })) || [];
@@ -2835,11 +2886,11 @@ async function loadVodGrid(typeId) {
     list.forEach(v => {
       const p = el("div", "poster focusable");
       const img = el("img");
-      const cover = v.imagePath || v.cover || v.icon || v.poster;
-      img.src = cover ? imgUrl(cover) : imgUrl((v.videoName || v.id) + ".jpg");
+      const cover = vodPoster(v);
+      img.src = cover ? imgUrl(cover) : imgUrl((vodName(v) || v.id) + ".jpg");
       img.onerror = () => { img.src = "/assets/img/mipmap__icon_vod_type_default.png"; img.style.objectFit = "contain"; img.style.padding = "2em"; };
       p.appendChild(img);
-      p.appendChild(el("div", "cap", v.videoName || nm(v) || ""));
+      p.appendChild(el("div", "cap", vodName(v)));
       p.onclick = () => openVodDetail(v);
       g.appendChild(p);
     });
@@ -2849,21 +2900,58 @@ async function loadVodGrid(typeId) {
 function openVodDetail(v) {
   vodCur = v;
   $("#vod-detail").hidden = false;
-  $("#vd-title").textContent = v.videoName || "";
-  const vc = v.imagePath || v.cover || v.icon || v.poster;
-  $("#vd-poster").src = vc ? imgUrl(vc) : imgUrl((v.videoName || v.id) + ".jpg");
+  $("#vd-title").textContent = vodName(v);
+  const vc = vodPoster(v);
+  $("#vd-poster").src = vc ? imgUrl(vc) : imgUrl((vodName(v) || v.id) + ".jpg");
   $("#vd-poster").onerror = () => { $("#vd-poster").src = "/assets/img/mipmap__icon_vod_type_default.png"; };
-  $("#vd-syn").textContent = v.synopsis || v.description || "";
+  $("#vd-syn").textContent = vodSynopsis(v);
   $("#vd-dir").textContent = v.director || "";
-  $("#vd-dur").textContent = v.duration || "";
-  $("#vd-price").textContent = v.price != null ? v.price : "";
+  $("#vd-dur").textContent = vodRuntime(v);
+  $("#vd-price").textContent = vodPrice(v);
   $("#vd-play").onclick = () => {
     $("#vod-detail").hidden = true;
+    /* VodDetailActivity.updateClickRate():425 - UpdateVodClickRate?vodId= */
     apiPost("/api/post", { ep: "update_vod_click", vodId: v.vodId || v.id }).catch(() => {});
-    startPlayer("vod", v);
+    playVod(v);
   };
   $("#vd-close").onclick = () => { $("#vod-detail").hidden = true; focusFirst("scr-vod"); };
   $("#vd-play").focus();
+}
+
+/* F6 [C] (round 39): the play URL of a film was NEVER resolved.
+   VideoPosterBean (GetVod) carries no url field at all - its getters are name,
+   name_1, posterImage, introduction, screenTime, director, actors, area, year,
+   language, typeName, keyword, price, id, typeId, clickRate. The APK asks
+   GetVodUrl?vodId={id} (VodDetailActivity.playVodVideoData():373-380), whose
+   callback converts the answer to a List<VodVideoBean>{id, number, url,
+   videoName, vodId}, then selectOrPlay():382 plays index 0 when there is a
+   single episode and shows the number dialog when there are more.
+   The port handed the POSTER bean straight to startPlayer(), so every VOD click
+   reached the player with no source to play. Now the list is fetched, the first
+   episode plays, and the whole list is handed to the player as its side list,
+   so the remaining episodes are one key away (the APK's number dialog, without
+   inventing new chrome). */
+async function playVod(v) {
+  const id = (v && (v.vodId || v.id)) || "";
+  let list = [];
+  try {
+    const r = await apiGet("vod_url", { vodId: id });
+    list = Array.isArray(r) ? r
+      : (r && typeof r === "object" ? (Array.isArray(r.list) ? r.list : [r]) : []);
+  } catch (e) { list = []; }
+  list = list.filter(b => b && beanSources(b).length);
+  if (!list.length) {
+    /* a head-end that publishes the url inline on the poster bean */
+    if (v && beanSources(v).length) { startPlayer("vod", v); return; }
+    toast(t("vod_no_video", "فایلی موجود نیست"));
+    return;
+  }
+  list.sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
+  startPlayer("vod", list[0], list);
+  if (list.length > 1) {
+    const sl = $("#side-list");
+    if (sl && sl.hidden) toggleSideList();     // selectOrPlay()'s number dialog
+  }
 }
 
 /* ----------------------------- REC / EPG ----------------------------- */
@@ -3584,6 +3672,7 @@ function onEnter(id) {
     clearInterval(S._epgT); stopLoadAnim();
     if (S.ad) { clearInterval(S.adTimer); S.ad = null; const ac = $("#ad-countdown"); if (ac) ac.hidden = true; }
     reportLiveWatch(null);
+    reportVodWatch(null);          // F2: leaving the player files the VOD record
     const ep = $("#epg-panel"), ed = $("#epg-detail");
     if (ep) ep.hidden = true;
     if (ed) ed.hidden = true;
