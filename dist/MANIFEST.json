@@ -1,35 +1,29 @@
 {
  "portable": {
-  "name": "PARDIK-IPTV-PORTABLE-2.7.2.06-2f13813.zip",
-  "sha256": "d5bc1e9af5af3322ff5d0c3dad57925d6552672e8ddd674ae2772a957676aee6",
-  "size": 99695202,
-  "commit": "2f13813",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-2.7.2.06-2f13813.zip"
+  "name": "PARDIK-IPTV-PORTABLE-2.7.2.06-4363c81.zip",
+  "commit": "4363c81",
+  "sha256": "fe876a0f07b1947614b8f312089882752e842c1df00c57da9fee9ecef7a4eb0e",
+  "size": 99701738,
+  "entries": 953,
+  "note": "FULL portable build: CPython 3.12.8 + FFmpeg + VLC bundled inside, no internet or installer needed on the target machine. Contains the round-39 APK-source audit fixes (register: analysis/DEFECTS_R39.md).",
+  "drive_id": "1_7HNTrAMppyhy3c-4Gi9VOhT13EESpbm",
+  "drive_url": "https://drive.google.com/file/d/1_7HNTrAMppyhy3c-4Gi9VOhT13EESpbm/view",
+  "url": "https://drive.google.com/file/d/1_7HNTrAMppyhy3c-4Gi9VOhT13EESpbm/view",
+  "in_git": false,
+  "provenance": "vendor/PROVENANCE.txt inside the zip; runtime hashes in SHA256SUMS.txt"
  },
- "commit": "2f13813",
+ "commit": "4363c81",
  "source": {
-  "name": "PARDIK-SOURCE-7c99610.zip",
-  "sha256": "0ffcdadfdd7a5f8b1fd662cb99c51517c3fb0c7e65d50bbcef76eee4fd99fd76",
-  "size": 12504573,
-  "commit": "7c99610",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-SOURCE-7c99610.zip"
- },
- "lite": {
-  "name": "PARDIK-IPTV-PORTABLE-LITE-2.7.2.06-214a319.zip",
-  "sha256": "4919e1709d48a33e862b999e476da9497d8907612328765ea719025d1fc3042e",
-  "size": 12459760,
-  "commit": "214a319",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-LITE-2.7.2.06-214a319.zip",
-  "note": "superseded by portable 2f13813; kept for reference"
- },
- "apk_source": {
-  "name": "PARDIK-APK-SOURCE-DERIVED-24cb5af.zip",
-  "sha256": "7706b5b6bdb6fd4e5cb47ce3b4a03d072b8f39adc739262819daad671587e992",
-  "size": 12600319,
-  "commit": "24cb5af",
-  "note": "APK-derived as-generated sources + full rebuild kit; APK bytes not included",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-APK-SOURCE-DERIVED-24cb5af.zip",
-  "superseded_by": "apk_full_source (full extraction from the APK bytes; Drive copy trashed)"
+  "name": "PARDIK-SOURCE-4363c81.zip",
+  "commit": "4363c81",
+  "sha256": "0279871c4ce0eee7c6fc5c3f2bd709a639f9d393e8b24636548a7bb2595688ba",
+  "size": 12511138,
+  "entries": 525,
+  "note": "program source for review: app, app_assets, install, tools, launchers, READMEs, reports",
+  "drive_id": "1Hj-JnY76gEtFdICq7fUJQYK8hdQO4i2p",
+  "drive_url": "https://drive.google.com/file/d/1Hj-JnY76gEtFdICq7fUJQYK8hdQO4i2p/view",
+  "url": "https://drive.google.com/file/d/1Hj-JnY76gEtFdICq7fUJQYK8hdQO4i2p/view",
+  "in_git": false
  },
  "apk_full_source": {
   "commit": "42d945b",
@@ -97,5 +91,8 @@
    }
   },
   "storage": "code + diff bundles are committed to dist/ and also on Drive; raw bundles are Drive-only"
- }
+ },
+ "defect_register": "analysis/DEFECTS_R39.md",
+ "round39_fixes": "A1-A6 live source ordering + the \"auto\" label root cause, B1-B3 mscore handshake gating, C5/C8/C8c/C9 endpoints, D dropped GetSettings fields, E1-E2 player UX, F1-F6 VOD/record",
+ "removed_entries": "lite (superseded by portable; failed in the field) and apk_source (superseded by apk_full_source); both zips deleted from dist/, both Drive copies trashed"
 }
