@@ -985,3 +985,209 @@ the one change this round should not make. The MStar middleware the original APK
 relied on (`streamMediaIp/Port = 127.0.0.1:8261`) is still absent on Windows, so
 channels whose only source was that local streamer remain unplayable here; that
 is the R36 finding and it is unchanged.
+
+
+## J. Round 47 — making the app lighter, given the base is a hotel platform
+
+The question was what can be done to lighten the program, given that the code
+base is hotel-oriented and has nothing to do with the residential deployment in
+use. "Lighter" turned out to mean two different things with two completely
+different answers, so both were measured separately rather than conflated.
+
+### J0. The honest size census first, because it kills the obvious plan
+
+The portable bundle is 953 entries, **221.4 MB uncompressed / 99.5 MB stored**:
+
+| component | MB | files |
+| --- | --- | --- |
+| `tools/vlc` | **121.26** | 339 |
+| `tools/ffmpeg.exe` | **64.65** | 1 |
+| `runtime/python` | 22.12 | 44 |
+| `app_assets/img` | 12.07 | 491 |
+| `app/web` | 0.91 | 8 |
+| `app` (the backend) | 0.23 | 2 |
+
+**84% of the bundle is two third-party binaries. All of the app's own code is
+1.14 MB — 0.5%.** So the plan the question implies, "delete the hotel code", is
+worth about one megabyte of two hundred and twenty-one. That had to be said
+before anything else, because it is the difference between a real answer and a
+satisfying one.
+
+Also worth recording as a trap: `APP_MODE` (`iptv_backend.py:88`) looked like a
+feature switch but is **purely textual**. It is read at nine places, all of them
+branding, log lines and the `/api/config` payload, and `app.js` never reads it at
+all. `residential` was therefore a re-brand, not a slimming: switching mode
+removed nothing. Any reduction had to be built, not configured.
+
+### J1. L1 — a residential gate on the head-end traffic
+
+Measured what a boot actually costs before changing anything
+(`tools/smoke/test_slim_boot.js`, real page against the mock head-end, one
+channel played):
+
+| | before | after |
+| --- | --- | --- |
+| head-end calls | 14 | **6** |
+| of which hotel-only | **11 (79%)** | **0 (0%)** |
+| head-end time | 226 ms | **53 ms** |
+| hotel share of that time | **184 ms (81%)** | 0 ms |
+| home-menu tiles | 8 | **5** |
+
+The eleven were `adv_image` **five separate times** (the lobby carousel is
+fetched once per surface that wants it), `bg_musics` twice, `weather_days`,
+`homepage_icon`, `welcome_word` and `adv_video_em`. None of it is visible to a
+resident: it paints lobby decoration, background music and a weather strip.
+
+Implemented as one choke point rather than fourteen edits — `HOTEL_ONLY` plus a
+guard at the top of `apiGet()`. In `residential` mode those endpoints are
+answered locally with the same empty shape each caller already tolerates, so the
+request never leaves the machine and the caller's own fallback (the built-in
+mipmap, the branding welcome text) is what shows. No caller needed changing,
+because every one of them already handled an empty answer: a head-end may
+legitimately have no adverts configured. **In `hotel` mode nothing is gated.**
+
+The tiles went through a second choke point, `residentialMenu()` inside
+`renderMainMenu()`, because there are two menu builders (`addDefaultMenu()` and
+the server-driven `addMenuItemData()` switch) and filtering where the array is
+consumed covers both and keeps the index `onMainMenuItem(i)` reads consistent
+with what is on screen. This needed `MainMenu()` to keep its tile kind, which it
+previously only used to derive the mipmap filenames.
+
+**Method note, because the measurement caught an error the code review did not:**
+the first run of the filter left **6** tiles, not 4. `HOTEL_TILES` had
+`"hotelService"`, which is the tile's `appName`; the `mip` value — the field
+actually stored — is `"service"`. Reading the code had looked unambiguous. Only
+counting the tiles on the screen showed it.
+
+### J2. L2 — the gate exposed a real freeze: `initMainWeather()` recursed forever
+
+With the gate in place the app stopped reaching the home screen at all. A
+watchdog harness settled it: the event loop was not blocked synchronously (there
+is not one `while`, `do` or `for(;;)` in the whole of `app.js`) — the timers had
+simply **stopped firing**, which is the signature of an unbounded *async*
+recursion monopolising the microtask queue.
+
+```js
+if (!d) {                                   // S.weatherToday never filled
+  box.hidden = true;
+  if (st.showWeather !== false) getWeatherWelcome().then(() => initMainWeather());
+  return;
+}
+```
+
+`getWeatherWelcome()` returns early whenever the answer carries no data, so
+`S.weatherToday` stays empty, so `initMainWeather()` calls it again, forever,
+with nothing to stop it and no delay between turns.
+
+This is **not** an artefact of the gate — it is a defect that was already there
+and had been pacing itself into invisibility. Against a real head-end every turn
+cost one HTTP round-trip, so the loop spun at roughly **40 requests a second,
+indefinitely**, while still yielding to the macrotask queue often enough that the
+page worked. That is why it survived four rounds of review: it never looked
+broken, it just never stopped asking. Answered instantly, the same loop became a
+pure microtask spin that starved every timer in the page — the EPG poll, the
+connection poll, the UI stall watchdog — and the app looked dead.
+
+Fixed by making the fetch happen **once** per entry to main (`S.weatherTried`,
+cleared in `enterMain()` so a weather push that does arrive later still paints),
+and by only re-entering when data actually appeared. Same class as P4: a retry
+with no termination condition.
+
+The other seven self-recursive functions were audited for the same shape. All are
+safe: `mainBgMusic`, `loadBgMusic`, `mainBgVideo` and `mainPpt` return on an
+empty list, `mainLiveBackground` retries only from `onerror` and is bounded to
+three, and the rest are event-driven. `initMainWeather()` was the only unbounded
+one.
+
+### J3. The parity suite had to become mode-aware, not quieter
+
+`smoke.js` went red with ten errors, and every one was a hotel surface the gate
+deliberately removes: the boot advert video, the welcome slideshow, the manager
+signature, welcome background music, four weather assertions, the `indexArea 1`
+banner and the pre-roll advert on channel entry.
+
+The wrong fix would have been deleting the assertions. They were replaced with
+`hotelErr()`, which pushes to `errors` in hotel mode and to a reported `skips`
+list otherwise, and the run now prints a `SKIPPED in residential mode (10)`
+block naming each one and saying how to assert it. Coverage is unchanged in hotel
+mode and the residential skips are visible rather than silent.
+
+### J4. Verification
+
+Both modes were run, because "hotel is untouched" is a claim that needs its own
+evidence:
+
+| run | result |
+| --- | --- |
+| `test_slim_boot.js` (new) | **ALL PASS** — reaches `scr-home`, 0 hotel calls, 0 hotel tiles, playback endpoints still called |
+| `smoke.js`, residential | **ERRORS (0)**, 10 skips reported |
+| `smoke.js`, `IPTV_MODE=hotel` | **ERRORS (0)**, **no skips** — all ten hotel assertions ran and passed; `boot screen = scr-bootvideo` is back |
+| `test_ws.py` | **58 / 0** |
+| `test_p1_vlc_dedupe.py` | **27 / 0** |
+| `test_p2_hd_dropout.py` | **21 / 0** |
+| `test_p3_start_latency.py` | **7 / 0** |
+| `test_p4_stale_error.py` | **11 / 0** |
+| `test_h7_eof.py` | **PASS**, `restarts = 2` (the P3 guard) |
+| `test_h8_ended.js` | **PASS**, no console errors |
+| `test_ad.js` | exit 0; its call census is exactly the six playback endpoints |
+| `test_picker.js` | **ALL ROUND-39 TESTS PASS** |
+| `py_compile` / `node --check` / `bash -n` / `pyflakes` | clean (the one `clen` warning at `iptv_backend.py:4890` predates this round) |
+
+Boot wall-clock was **not** compared between runs and is not claimed: the two
+runs advanced the welcome screen differently (a key in the first, the language
+click the screen actually waits for in the second), so the numbers measure
+different things. The welcome screen waiting for the guest is by design — the
+exit is a click on `tv_chinese`/`tv_english`, and only `skipWelcomePage` walks
+straight through.
+
+### J5. What the size options actually are, measured
+
+**Tier A — done, zero bytes.** L1 and L2 above. This is the runtime weight: fewer
+requests on the cable at boot, four fewer tiles to render and navigate, no
+unbounded retry loop, and no pre-roll advert between pressing a channel and
+watching it. It does not make the download smaller and it was never going to.
+
+**Tier B — about 30 MB of 221 (13.5%), low risk, not applied.** Of VLC's
+113.65 MB of plugins, the ones a broadcast IPTV client cannot reach: the
+**encoders** (`x264`, `x26410b`, `x265`, `vpx`, `aom` — 11.3 MB; this app only
+ever decodes), screensavers and visualisations (`goom`, `projectm`,
+`glspectrum`, `spatialaudio`), video filters (`sharpen`, `sepia`, `posterize`,
+`motionblur`, `hqdn3d`, `antiflicker`, `scene`, `erase`, `logo`, `marq`,
+`subsdelay`, `remoteosd`), disc and archive access (`dvdnav`, `dvdread`,
+`libbluray` + its two jars, `dcp`, `folder`, `zip`, `rar`, `7zip`), and services
+(`upnp`, `podcast`, `sap`, `vnc`, `srt`, `gnutls`, `taglib`).
+Two cautions recorded so nobody repeats them: **`libwasapi` and
+`libaccess_wasapi` are the Windows audio output and must stay** — a name-based
+filter matching `wav` catches them; and `libass`, `freetype`, `adaptive` and
+`mkv` should stay for VOD subtitles, HLS played inside VLC and Matroska.
+This prune **cannot be functionally verified in this sandbox** (the binaries are
+Windows PE and cannot execute here), so it is deliberately not applied to the
+shipped bundle; it needs one MPEG-2/AC3 channel played on the field box first.
+
+**Tier C — 121 MB of 221 (55%), the real lever, and already supported by the
+code.** `find_vlc()` does not require the bundled copy: it searches
+`%ProgramFiles%\VideoLAN\VLC\vlc.exe`, `%ProgramFiles(x86)%`, `%LOCALAPPDATA%`
+and the portable tree, in that order, and there is a pinned self-heal download
+(`VLC_PINNED = get.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.zip`,
+`IPTV_VLC_FETCH` defaulting to **on**, `_vlc_fetch_loop()`) that unpacks into
+`FF_DIR/vlc` if no VLC is found. A bundle without `tools/vlc` therefore still
+plays on any box with VLC installed, and fetches the pinned 3.0.21 on any box
+without one — which also matches the field's VLC 3.0. Only the packaging would
+change, not the app.
+
+**Rejected.** Stripping the Python runtime (22.12 MB, of which `python312.dll`
+6.92 and `python312.zip` 3.50 are not removable, and `libcrypto-3` /
+`libssl-3` / `sqlite3` are load-bearing for the settings store and any https
+head-end) for a few megabytes against the risk of a runtime that fails on the
+field box; and dropping `ffmpeg.exe` (64.65 MB), which is the transcode path
+itself.
+
+### J6. Not done here, and why
+
+The four hotel tiles are hidden from the menu but their screens, handlers and the
+~22 hotel-only `get_*` endpoints behind them are **still in the code**. Deleting
+them would save roughly 1 MB of a 221 MB bundle while making the hotel build
+impossible and the diff unreviewable, so the gate was chosen over the excision:
+the traffic and the menu are the parts the resident actually pays for, and both
+are now zero. If a hotel-mode-free fork is ever wanted, `HOTEL_ONLY` and
+`HOTEL_TILES` are the complete inventory of what to cut.

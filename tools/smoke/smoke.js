@@ -10,6 +10,15 @@ const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", { url: BASE +
 async function main() {
   const cfg0 = await (await fetch(BASE + "/api/config")).json();
   const mode = cfg0.mode || "residential";
+  /* L1 (round 47): in residential mode the app answers the hotel-only head-end
+     calls locally (see HOTEL_ONLY in web/app.js), so the lobby advert carousel,
+     the boot/welcome clips, the manager signature, background music, the weather
+     strip and the pre-roll advert are deliberately absent. In hotel mode every
+     one of these is still asserted exactly as it was - the parity suite keeps its
+     full coverage of the APK, and the residential skips are reported, not
+     silently dropped. */
+  const skips = [];
+  const hotelErr = (msg) => { if (mode === "hotel") errors.push(msg); else skips.push(msg); };
   console.log("deployment mode =", mode, "| product =", (cfg0.branding || {}).product,
     "| subtitle =", (cfg0.branding || {}).subtitle);
   const res = await fetch(BASE + "/");
@@ -107,7 +116,7 @@ async function main() {
   await sleep(600);
   console.log("boot screen =", active(), "| #ping-text =", (doc.querySelector("#ping-text") || {}).textContent,
     "| #ping-tips =", (doc.querySelector("#ping-tips") || {}).textContent);
-  if (active() !== "scr-boot" && active() !== "scr-bootvideo") errors.push("the boot screen is not PingServerActivity: " + active());
+  if (active() !== "scr-boot" && active() !== "scr-bootvideo") hotelErr("the boot screen is not PingServerActivity: " + active());
   const pingBg = w.getComputedStyle(doc.querySelector("#ping-bg")).backgroundImage || "";
   console.log("[ping] background =", pingBg.slice(0, 80));
   if (!/pic_ping_bg/.test(pingBg)) errors.push("the boot background is not @mipmap/pic_ping_bg: " + pingBg);
@@ -172,7 +181,7 @@ async function main() {
     console.log("[v2] after skip key, active =", active());
     if (active() !== "scr-welcome") errors.push("the boot advert video did not continue to the welcome screen");
   } else {
-    errors.push("expected the boot advert video screen (settings.advVideoEM)");
+    hotelErr("expected the boot advert video screen (settings.advVideoEM)");
   }
 
   /* ---- WelcomeStyleZeroActivity (activity_welcome.xml): the 900x450dp card over
@@ -199,9 +208,9 @@ async function main() {
       "|", (doc.querySelector("#wel-weather-txt") || {}).textContent, (doc.querySelector("#wel-weather-range") || {}).textContent,
       "| forecast hidden =", doc.querySelector("#wel-forecast").hidden,
       "|", Array.from(doc.querySelectorAll(".wel-fday span")).map(n => n.textContent).join(","));
-    if (ppt.hidden) errors.push("welcome slideshow (GetAdvImage?type=1) is not showing");
-    if (sign.hidden) errors.push("manager signature (GetAdvImage?type=12) is not showing");
-    if (!mus || !mus.src) errors.push("welcome background music (apk/getClientBackgroundMusics) not started");
+    if (ppt.hidden) hotelErr("welcome slideshow (GetAdvImage?type=1) is not showing");
+    if (sign.hidden) hotelErr("manager signature (GetAdvImage?type=12) is not showing");
+    if (!mus || !mus.src) hotelErr("welcome background music (apk/getClientBackgroundMusics) not started");
     if (doc.querySelector("#wel-user").hidden) errors.push("tv_user_name is still GONE after GetClient");
     if (!/guest/.test((doc.querySelector("#wel-user") || {}).textContent || "")) {
       errors.push("tv_user_name does not carry Client.checkPerson: " + (doc.querySelector("#wel-user") || {}).textContent);
@@ -210,10 +219,10 @@ async function main() {
       errors.push("welcome_end_hotel_manager does not carry Settings.hotelName: " + (doc.querySelector("#wel-manager") || {}).textContent);
     }
     if (!/18/.test((doc.querySelector("#wel-weather-txt") || {}).textContent || "")) {
-      errors.push("the welcome weather is not filled from apk/getWeatherDays");
+      hotelErr("the welcome weather is not filled from apk/getWeatherDays");
     }
     if (doc.querySelector("#wel-weather").hidden || doc.querySelector("#wel-forecast").hidden) {
-      errors.push("setShowWeather() did not make both weather layouts visible");
+      hotelErr("setShowWeather() did not make both weather layouts visible");
     }
     if (!/\d{2}:\d{2}/.test((doc.querySelector("#wel-time") || {}).textContent || "")) {
       errors.push("cur_time_view is not HH:mm");
@@ -302,9 +311,9 @@ async function main() {
     console.log("[main] weather hidden =", wx.hidden, "|", (doc.querySelector("#main-weather-status") || {}).textContent,
       (doc.querySelector("#main-weather-range") || {}).textContent,
       "| banner hidden =", doc.querySelector("#main-banner").hidden, "(indexArea =", (conn.server_settings || {}).indexArea, ")");
-    if (wx.hidden) errors.push("weather_layout_main is hidden although the welcome screen got weather");
+    if (wx.hidden) hotelErr("weather_layout_main is hidden although the welcome screen got weather");
     if ((conn.server_settings || {}).indexArea === 1 && doc.querySelector("#main-banner").hidden) {
-      errors.push("indexArea 1 must run the GetAdvImage?type=0 banner behind the menu");
+      hotelErr("indexArea 1 must run the GetAdvImage?type=0 banner behind the menu");
     }
     /* the tiles are the head-end's list, in order, with the APK's own artwork */
     const want = (conn.server_settings || {}) && menu.length;
@@ -388,7 +397,7 @@ async function main() {
   console.log("player loading visible =", doc.querySelector("#player-loading").style.display);
   console.log("ch badge =", (doc.querySelector("#ch-name") || {}).textContent);
   const sawAd = await skipAd();
-  if (!sawAd) errors.push("expected a pre-roll advert on channel 1 (GetNextAdv)");
+  if (!sawAd) hotelErr("expected a pre-roll advert on channel 1 (GetNextAdv)");
 
   // back to home, open VOD
   for (let i = 0; i < 3; i++) { doc.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await sleep(400); }
@@ -746,6 +755,12 @@ async function main() {
 
   console.log("\n=== ERRORS (" + errors.length + ") ===");
   errors.slice(0, 25).forEach(e => console.log(" *", e));
+  if (skips.length) {
+    console.log("\n=== SKIPPED in " + mode + " mode (" + skips.length + ") ===");
+    console.log("    hotel-only surfaces the residential gate switches off;");
+    console.log("    run the backend with IPTV_MODE=hotel to assert them all.");
+    skips.slice(0, 25).forEach(e => console.log(" -", e));
+  }
   process.exit(errors.length ? 1 : 0);
 }
 main().catch(e => { console.error("smoke crashed:", e); process.exit(2); });

@@ -94,6 +94,7 @@ const S = {
   isGetWelcomeWordSuccessCh: false, isGetWelcomeWordSuccessEn: false,
   welDelay: null,
   weatherToday: null,      // EVENT_TODAY_WEATHER, sticky for the main screen
+  weatherTried: false,     // L2: initMainWeather() fetches once, not forever
   /* MainStyleThirdActivity fields */
   isShowPackage: false, isShowEpgInfo: false, isShowAppInMenu: false, recordMode: 0,
   /* G10: head-end remote control drained from /api/ws/events */
@@ -148,7 +149,47 @@ async function cfg() {
   } catch (e) {}
   return d;
 }
+/* ------------------- residential mode (round 47, L1) -------------------
+   The code base is a HOTEL APK, so a residential install was still paying for
+   the hotel half of it. Measured on a real boot (tools/smoke/test_slim_boot.js
+   against the mock head-end), 11 of the 14 head-end calls made while starting
+   up - 79% of the calls and 81% of the head-end time - asked for things a
+   resident never sees: the lobby advert carousel (GetAdvImage, fetched five
+   separate times), background music, the weather strip, the homepage icon set
+   and the guest welcome wording.
+
+   `hotel` mode is untouched: every one of these calls is still made exactly as
+   the APK makes it. In `residential` mode (the default, IPTV_MODE) the call is
+   answered here with the same empty shape each caller already tolerates, so it
+   never leaves the machine and the caller's own fallback - the built-in mipmap,
+   the branding welcome text - is what shows. No caller needed changing: they all
+   already handle an empty answer, because the head-end may legitimately have no
+   adverts configured. */
+const HOTEL_ONLY = new Set([
+  /* lobby carousel, boot/welcome clips, pre-roll advertising */
+  "adv_image", "adv_video_em", "next_adv", "add_adv_history",
+  /* the "music" tile and everything playing behind the menu */
+  "bg_musics", "bg_videos", "music_category", "music_list", "album",
+  /* room-service commerce: ordering, billing, the room itself */
+  "scenery", "hotel", "hotel_type", "hotel_information", "food_types", "food",
+  "food_order", "goods", "goods_order", "clothing_type", "service_order",
+  "service_icon", "wakeup", "folio", "consume", "pms_status", "room_info",
+  /* guest-facing decoration */
+  "weather_days", "homepage_icon", "welcome_word",
+]);
+/* the shape each of those callers already treats as "nothing configured" */
+const HOTEL_EMPTY = { welcome_word: null, weather_days: null, homepage_icon: null,
+                      folio: null, pms_status: null, room_info: null,
+                      hotel_information: null };
+function hotelOnly(ep) {
+  return S.mode !== "hotel" && HOTEL_ONLY.has(String(ep || ""));
+}
+
 async function apiGet(ep, params) {
+  if (hotelOnly(ep)) {
+    const v = HOTEL_EMPTY[ep];
+    return v === undefined ? [] : v;
+  }
   const q = new URLSearchParams(Object.assign({ ep: ep }, params || {}));
   const r = await fetch("/api/call?" + q.toString());
   const j = await r.json();
@@ -1171,6 +1212,7 @@ function enterMain(layout) {
   initMainView(layout);
   initMainTitleData();
   isShowWifi();
+  S.weatherTried = false;                  // L2: a fresh entry may fetch once
   initMainWeather();
   getMainPageMenu();
   /* right_show_action(): the strip slides in, 2000 ms */
@@ -1236,9 +1278,27 @@ function initMainWeather() {
   const d = S.weatherToday;
   if (!d) {
     /* EVENT_TODAY_WEATHER is sticky in the APK: the welcome screen already
-       fetched it. Entering main directly (skipWelcomePage) has to fetch it. */
+       fetched it. Entering main directly (skipWelcomePage) has to fetch it.
+
+       L2 (round 47): exactly once. This branch used to read
+         getWeatherWelcome().then(() => initMainWeather());
+       with nothing to stop it. When the head-end publishes no weather -
+       showWeather on but an empty answer, or no weather module at all -
+       getWeatherWelcome() returns without ever filling S.weatherToday, so the
+       pair recursed forever. Each turn cost one HTTP round-trip, so it spun at
+       roughly 40 requests a second indefinitely instead of freezing, which is
+       why it survived review; with the residential gate answering instantly the
+       same loop became a pure microtask spin that never yielded to the macrotask
+       queue, starving every timer in the page (the EPG poll, the connection
+       poll, the UI stall watchdog) and leaving the app looking dead. One attempt
+       and then the layout stays hidden - which is what the APK shows on a
+       head-end without weather. The flag is cleared on a fresh entry to main, so
+       a weather push that does arrive later still paints. */
     box.hidden = true;
-    if (st.showWeather !== false) getWeatherWelcome().then(() => initMainWeather());
+    if (st.showWeather !== false && !S.weatherTried) {
+      S.weatherTried = true;
+      getWeatherWelcome().then(() => { if (S.weatherToday) initMainWeather(); });
+    }
     return;
   }
   if (st.showWeather === false) { box.hidden = true; return; }
@@ -1270,6 +1330,7 @@ function MainMenu(id, icon, iconFocus, mip, name, appName, act, skip) {
   return { id: id, icon: icon || "", iconFocus: iconFocus || "",
            errorIcon: "mipmap__icon_" + mip + ".png",
            errorIconFocus: "mipmap__icon_" + mip + "_large.png",
+           kind: mip || "",
            name: name || "", appName: appName || "", act: act || null, skip: skip !== false };
 }
 
@@ -1405,9 +1466,24 @@ function addLocalThirdAppInMenu() {
    iv_menu 190x140dp and tv_menu_name 20sp #FFFFDD94. A server icon is loaded
    through IptvSP.getImagePath(); with none, the built-in mipmap shows - and the
    focused tile swaps to its *_large variant (onItemSelected). */
+/* The tile kinds that exist only in a hotel: lobby scenery, the food/dinner
+   menu, room service, the hotel introduction and the music player. Filtering
+   here rather than at each m.push() covers both menu builders at once, and
+   happens before the padding calculation and before renderMainMenu() stamps the
+   index that onMainMenuItem(i) reads - so what is on screen and what the click
+   handler indexes stay the same list. */
+const HOTEL_TILES = ["scenery", "dinner", "service", "hotel", "music"];
+function residentialMenu() {
+  if (S.mode === "hotel") return;
+  const before = S.mainMenus.length;
+  S.mainMenus = S.mainMenus.filter(it => HOTEL_TILES.indexOf(it.kind) < 0);
+  S.hotelTilesHidden = before - S.mainMenus.length;
+}
+
 function renderMainMenu() {
   const nav = $("#home-menu");
   if (!nav) return;
+  residentialMenu();
   nav.innerHTML = "";
   S.mainMenus.forEach((item, i) => {
     const b = el("button", "mm-item focusable");
