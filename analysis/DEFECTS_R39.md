@@ -515,3 +515,229 @@ following its own instructions:
    from its own directory trying `windows_app/app/…` and `app/…` at every level,
    so one copy works in both layouts. Verified by extracting the bundle to a
    clean directory and running both: 35 and 58 assertions, 0 failures.
+
+## H. Round-44 audit — the first pass with a real ffmpeg executing the code
+
+Rounds 39-43 read the APK and reconciled it against our source, and ran the
+protocol/UI harnesses. None of them ever executed a frame of video: the sandbox
+had no `ffmpeg`, so `find_ffmpeg()` failed, every playback path short-circuited
+and the six `smoke.js` errors were written off as environmental. Round 44 put a
+real ffmpeg on PATH (`vendor/ffmpeg`, Linux n9.0.2 extracted from the
+`imageio-ffmpeg` 0.8.2 manylinux wheel) and ran the whole app against the mock
+head-end with actual media.
+
+**Method correction — "the six smoke errors are environmental" was false, and
+it was recorded as a do-not-chase instruction in three consecutive rounds.**
+With a real ffmpeg present the same six failures reproduced exactly. Root
+causes: four were a genuine dialog-timing defect in the app (H4) plus a fixed
+4 s sleep in the test, and two were the test clicking a bouquet row and then
+asserting that a channel had started (H6). A test failure that survives the
+removal of its suspected environmental cause is not environmental. The shipped
+`TESTING.txt` repeated the false claim verbatim ("Six errors are expected … they
+are environmental"); it now says **expect zero errors** and explains why the
+earlier claim was wrong.
+
+### H1 — the escalation regex could not see a 4:4:4 source
+`BAD_VIDEO_RE` (`windows_app/app/iptv_backend.py`, ~2298) is what decides that a
+stream cannot be handed to the browser's MSE and must be re-encoded. It listed
+profile *names* (`High 10`, `Hi422`, `4:2:2`, `hevc`, `mpeg2video` …) but not
+`High 4:4:4 Predictive` / `Hi444`, and no pixel format at all. A 4:4:4 source
+therefore took the `-c:v copy` path into HLS, the browser failed with
+`MEDIA_ERR_DECODE` and `_maybe_escalate` stayed silent — a black screen with the
+decoder blamed for a container/codec mismatch.
+
+Reproduced with real ffmpeg against `tools/mock_media/test.ts`, which the mock
+generates as **h264 (High 4:4:4 Predictive), yuv444p(progressive), 640x360,
+25 fps** (libx264 keeps lavfi's 4:4:4 input when no `-pix_fmt` is given). The
+copy-mode segment served to the browser was 535,424 B, decoded cleanly in ffmpeg
+(`Duration 00:00:10.04`, byte 0 = 0x47 with a sync byte every 188 B) and was
+simply not MSE-safe.
+
+**Fix:** added `Hi444|4:4:4|yuv422p|yuv444p|yuv420p1[02]le|yuv422p1[02]le|yuv444p1[02]le`.
+`yuvj420p` is deliberately *not* matched — it is 8-bit 4:2:0 full range and it
+plays. **Verified end to end:** the same `/stream/play` request now reports
+`mode=transcode escalated=True`, the backend notes `codec '…High 4:4:4
+Predictive…' not MSE-safe - restarting in transcode mode`, and the
+post-escalation playlist (`TARGETDURATION:2`, `MEDIA-SEQUENCE:5`) serves
+`seg00005.ts` → HTTP 200, 103,964 B, probing as **h264 (Main), yuv420p(progressive),
+640x360, 25 fps** + **aac (LC), 48000 Hz, stereo**. Regression table run against
+the imported `BAD_VIDEO_RE`: **8/8 correct, 0 problems** — flags the 4:4:4 repro,
+High 10, 4:2:2, hevc and mpeg2video; passes Constrained Baseline/yuv420p, plain
+Main/yuv420p and `yuvj420p`.
+
+### H2 — the comment above that regex was factually wrong, and it is why H1 survived
+The comment claimed the ffmpeg banner carries **no** `pix_fmt`, so the `yuv*`
+alternatives in the pattern were dead code. That premise is false. `_drain`
+(line ~3146) passes `_maybe_escalate(txt)` the **whole stderr line**, which does
+contain the pixel format:
+
+    Stream #0:0[0x100]: Video: h264 (High 4:4:4 Predictive) ([27][0][0][0] / 0x001B), yuv444p(progressive), 640x360 [SAR 1:1 DAR 16:9], 25 fps, …
+
+Only the separate `self.codec` capture (which stops at the first comma) lacks
+it. A wrong comment next to a regex is how the regex stays wrong: it told the
+next reader that the obvious fix was pointless. **Fix:** the comment now records
+which string each consumer actually receives, so the `yuv*` alternatives cannot
+be "simplified" away again.
+
+### H3 — `package-lock.json` was git-ignored, so `npm ci` could not run
+`.gitignore:14` ignored `tools/smoke/package-lock.json`. Consequences: a fresh
+clone could not run `npm ci` at all (no lock file), even though the source
+bundle's own generated `TESTING.txt` instructs the reviewer to run exactly that;
+and `build_package.sh` copies the lock with `|| true`, so the shipped bundle was
+non-deterministic — it contained a lock only if the build machine happened to
+have one. **Fix:** replaced the ignore line with a comment explaining why the
+lock is committed. `npm install` produced a 28,037 B lock (63 packages);
+`rm -rf node_modules && npm ci` → exit 0, jsdom loads.
+
+### H4 — the live-playback check opened its dialog only after it had finished
+`runDiagnose()` in `windows_app/app/web/app.js` awaited `/api/diagnose` and only
+then opened `#input-modal`. That endpoint blocks: measured **6.013 s on three
+consecutive runs** locally, because `_multicast_probe(secs=3.0)` makes two passes
+(a blind bind and a group bind). In the field it is far worse — RTSP is 4 s
+connect + 3 s read, `media_ports` is 3 × 0.8 s and the head-end TCP probe is 4 s,
+so ~20 s. For all of that time the only feedback was a "…" in one settings row:
+the guest had no idea whether the app was working, hung, or broken, and the
+natural response is to close it.
+
+**Fix:** the dialog now opens **immediately** with a pending `diag-item`
+("در حال بررسی…" plus an explicit do-not-close hint) and pending ok/cancel
+handlers; a fetch failure fills the dialog with a bad row instead of returning
+silently. Four new i18n keys (`diag_running`, `diag_running_hint`, `diag_failed`,
+`close`) in all three locales — 279 keys total. **Verified:** `[diag] opened
+within 400 ms = true | pending row = …در حال بررسی…`, then 18 result rows.
+
+The test side had the same defect in miniature: `smoke.js:463` did
+`diagRow.click(); await sleep(4000)` against a 6.013 s endpoint, so it asserted
+on an empty dialog. A fixed sleep in a test is itself a bug — it now polls until
+the rows appear, and asserts the immediate open **separately** from the eventual
+content so the two failures stay distinguishable.
+
+### H5 — the diagnose hints named a machine nobody had probed
+The `timeshift_http` failure hint told the user to open
+`http://10.21.0.10:8060/` — a **literal**, while `probe_timeshift_background()`
+resolves the host from `server_settings.timeshiftServerIp` (falling back to
+`SETTINGS.server_ip`) and the port from `timeshiftServerPort` (falling back to
+8060). On any install that is not the factory default the hint sent the user to
+a different machine *and* a different port than the one just tested. The
+`media_ports` hint had the same habit, hardcoding "control port 8030".
+
+**Fix:** a single `timeshift_base()` helper is now the source of truth for both
+the probe and the hint, so they cannot drift again; the recorded base is kept in
+`TIMESHIFT["base"]` and the hint prints it. `media_ports` prints the configured
+`server_port`. `RecPlayerActivity.playRecProg:307` is the APK authority for the
+`timeshiftServer*` precedence. **Verified with a non-default port on purpose:**
+the mock advertises `timeshiftServerPort=9090`, and the hint now reads
+`http://127.0.0.1:9090/` — the old code would have printed `10.21.0.10:8060`,
+wrong on both halves.
+
+### H6 — the smoke test never actually played a channel (test defect, 2 errors)
+`renderNav()` renders **both** bouquets and channels into the same `#pkg-list` as
+`.pkg-item`; a bouquet row additionally carries `.pkg-menu`. Two places in
+`smoke.js` clicked a single `#pkg-list .pkg-item` — which is always a bouquet at
+that point — and then asserted that playback had started:
+
+* the live-flow check asserted a pre-roll advert, and reported
+  `expected a pre-roll advert on channel 1 (GetNextAdv)`;
+* the m3u check asserted `active()==="scr-player"` and reported
+  `a playlist channel did not start` with `src = ` empty.
+
+The advert feature itself was never broken. An instrumented harness
+(`tools/smoke/test_ad.js`, which records every request the page makes) proves the
+full chain works: `GetNextAdv?liveId=1` → `status:200` with
+`resource{url:/iptv2/vod/ad.mp4, allowSkip:true, countTime:"6"}` →
+`#ad-countdown` visible ("۶ ثانیه │ شمارش معکوس آگهی") → `#video.src` =
+`/stream/play?src=…ad.mp4` → screen `scr-player`. **Fix:** both places now drill
+into the bouquet first and then click a `.pkg-item` *without* `.pkg-menu`.
+`smoke.js` reports **ERRORS (0)**.
+
+### H7 — a clean ffmpeg exit was a state the watchdog could not represent
+`StreamSession.check()` guarded its dead-path with `poll() not in (None, 0)` —
+it only ever looked at **non-zero** exits. A clean exit (code 0) then fell
+through *both* branches: the first was skipped by the `!= 0` test, and the
+`elif self.alive()` stall watchdog cannot run once `poll()` returns any number.
+Nothing at all happened. The session sat `alive=false / error=null /
+restarts=0` indefinitely, so a viewer whose channel stopped got no message, no
+retry and no recovery except picking another channel by hand.
+
+**Measured, not reasoned.** The pre-fix backend was extracted from HEAD
+(`git show HEAD:…`), run on a separate port with its own `IPTV_DATA_DIR`, and
+driven by `tools/smoke/test_h7_eof.py` against a finite MSE-safe source while
+re-requesting the playlist exactly as a player would. Old code:
+`alive=False restarts=0 error=None`, unchanged for the whole 55 s window. New
+code on the same input: `restarts=0 → 1 → 2`, then
+`error='source ended: the stream reached end-of-file (ffmpeg exit 0) - the
+head-end stopped sending this channel'`, and `/stream/play` returns HTTP 500
+with that same text as JSON, which is what drives the UI panel.
+
+**Correction to my own first claim about this item.** I initially reported that
+the playlist was left open-ended, so an HLS client would poll a manifest that
+can never advance. That part is **wrong**: measured on the *old* backend's data
+directory, `#EXT-X-ENDLIST` was present — ffmpeg's HLS muxer writes it itself
+when it finishes cleanly. The observable symptom is therefore a stream that
+simply stops with no explanation, not an infinite poll. The added
+`finalise_playlist()` is kept as a defensive measure for the case ffmpeg is
+*killed* rather than finishing (watchdog kill, GC, abrupt source death — where
+no ENDLIST is written); it is idempotent and checks for an existing tag.
+
+`safe.ts` is now generated by the mock's `ensure_media()` (h264 Main/yuv420p,
+10 s) because `/stream/play` only opens an HLS session for `rtsp`/`udp`/`mpegts`
+kinds — an http `.mp4` is proxied raw and creates no session at all, so it
+cannot exercise this path.
+
+### H8 — the player never listened for a stream ending, then blamed the decoder
+Every `onended` in `app.js` belonged to the boot video, the welcome video, the
+background videos, the background music or the advert (`playAd`) — and
+`finishAd()` sets `video.onended = null`. The **main player had no `onended`
+handler**, so when a live channel's stream ended (which is exactly the H7
+condition, and which ffmpeg signals by writing `#EXT-X-ENDLIST`) the element
+fired `ended`, nothing listened, and the guest was left on a frozen last frame.
+
+**Fix:** `playItem` now arms `video.onended`, guarded by `S.ad` (the advert owns
+that case) and `S.cur === "scr-player"` (the guest may have left), and routes
+into `showPlayerError(…, { ended: true })`, which already owns the whole
+recovery ladder. A new rung replays the *same* source once — on a continuous
+live feed a clean end usually means the head-end hiccupped — before spending a
+source fallback. `endRetried` is reset in the same place as `mcRetried`/`falls`
+(the `keepRetry` branch of `playItem`) so zapping to another channel gets its own
+replay and the manual retry button restores the full ladder.
+
+Following that rung exposed a second, smaller defect: the panel's headline was
+chosen by a regex that only distinguished "no data" from everything else, so an
+ended stream was titled **"کدگشایی ویدئو ناموفق بود"** ("Decoding video
+failed!") while its own detail line correctly said the stream had ended — the
+same "blame the decoder for the network's sin" mistake the adjacent comment
+already complained about, now for a third cause. **Fix:** an explicit
+`ended` case sets the headline to `stream_ended` ("جریان این کانال تمام شد؛
+سرچشمه دیگر داده نمی‌فرستد"), matched on `opts.ended` *or* the backend's own
+wording, since the panel can also be reached from a later rung that no longer
+carries `opts.ended`.
+
+**Verified** by `tools/smoke/test_h8_ended.js`: `#video.onended` is armed after
+`finishAd()` cleared it; the first `ended` produces exactly one new `play()`
+call (the replay — note that `#video.src` is *unchanged*, because the fix
+replays the same source, so a network counter cannot observe it in jsdom); and
+repeated events are bounded, reaching the panel on the third attempt with the
+honest headline. No console errors.
+
+### Environment and verification for this round
+Real ffmpeg `n9.0.2` at `vendor/ffmpeg` (git-ignored), mock head-end on :8030
+(`MOCK_PROTOCOL=mscore MOCK_TSM=1`), backend on :8799 with `IPTV_FFMPEG` set.
+
+| check | result |
+|---|---|
+| `node tools/smoke/test_picker.js` | 35 assertions, all pass |
+| `python3 tools/smoke/test_ws.py` | **58 PASS / 0 FAIL** |
+| `BASE=… node tools/smoke/smoke.js` (180 s, real ffmpeg) | **ERRORS (0)** — was 6 |
+| `python3 tools/smoke/test_h7_eof.py` | **PASS** (twice, stable) |
+| `node tools/smoke/test_h8_ended.js` | **PASS** |
+| `node tools/smoke/test_ad.js` | advert chain proven end to end |
+| `/api/diagnose` | 10 PASS / 6 FAIL — unchanged from before the fixes |
+| `py_compile` / `node --check` / `bash -n` | all OK |
+
+The six remaining `/api/diagnose` failures are environmental and were verified
+not to be regressions (identical before and after): `ip_address` (the sandbox
+adapter holds 169.254.0.21), `firewall_rules` (a Windows-only marker),
+`media_ports` (the mock does not listen on 554/8060/8080), `timeshift_http`
+(it does not listen on 9090 either), `headend_protocol` (`protocol=mscore` with
+no MStar middleware on this machine) and `multicast_recv` (0 bytes — no
+multicast in the sandbox).

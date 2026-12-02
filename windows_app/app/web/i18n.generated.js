@@ -229,6 +229,26 @@ window.I18N = {
   "fa": "نمونهٔ کانال‌ها",
   "zh": "Sample channels",
  },
+ "diag_running": {
+  "en": "Checking…",
+  "fa": "در حال بررسی…",
+  "zh": "Checking…",
+ },
+ "diag_running_hint": {
+  "en": "The multicast probe takes a few seconds; please leave this window open.",
+  "fa": "پروب مولتی‌کست چند ثانیه طول می‌کشد؛ پنجره را نبندید.",
+  "zh": "The multicast probe takes a few seconds; please leave this window open.",
+ },
+ "diag_failed": {
+  "en": "The check could not be completed",
+  "fa": "بررسی ناموفق بود",
+  "zh": "The check could not be completed",
+ },
+ "close": {
+  "en": "Close",
+  "fa": "بستن",
+  "zh": "Close",
+ },
  "diag_tcp_head_end": {
   "en": "Connection to the head-end",
   "fa": "اتصال به هداند",
@@ -283,6 +303,11 @@ window.I18N = {
   "en": "Handed over to the external player",
   "fa": "پخش به پخش‌کنندهٔ خارجی سپرده شد",
   "zh": "已切换到外部播放器"
+ },
+ "stream_ended": {
+  "en": "This channel's stream ended; the source is no longer sending data",
+  "fa": "جریان این کانال تمام شد؛ سرچشمه دیگر داده نمی‌فرستد",
+  "zh": "This channel's stream ended; the source is no longer sending data"
  },
  "ffmpeg_missing": {
   "en": "not found",

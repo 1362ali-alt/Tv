@@ -11,7 +11,13 @@ google_drive/
 windows_app/app/_userdata/
 tools/mock_media/
 tools/smoke/node_modules/
-tools/smoke/package-lock.json
+# H3 (round 44): package-lock.json used to be ignored here. That made
+# `npm ci` impossible on a fresh clone - and TESTING.txt inside the published
+# source bundle tells reviewers to run exactly that. It also made the bundle
+# itself non-deterministic, because build_package.sh copies the lock file with
+# `|| true`: when it happened to be absent locally the bundle silently shipped
+# without it. A lock file is the reproducible-install artifact; ignoring it
+# defeats its only purpose. node_modules stays ignored (regenerable, huge).
 node_modules/
 dist/*
 vendor/

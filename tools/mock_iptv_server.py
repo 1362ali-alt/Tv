@@ -419,6 +419,20 @@ def ensure_media():
                         "testsrc=size=640x360:rate=25:duration=20", "-f", "lavfi", "-i",
                         "sine=frequency=330:duration=20", "-c:v", "libx264", "-preset", "ultrafast",
                         "-c:a", "aac", "-f", "mpegts", ts], check=True)
+    # H7 (round 44): an explicitly MSE-safe MPEG-TS - h264 Main / yuv420p / AAC.
+    # test.ts above comes out as "High 4:4:4 Predictive / yuv444p" because
+    # libx264 keeps lavfi's 4:4:4 input when no -pix_fmt is given. That accident
+    # makes test.ts the perfect repro asset for the BAD_VIDEO_RE escalation fix
+    # (H1/H2) but useless for testing the clean-exit path: the escalation adds a
+    # transcode restart that muddies the timeline. tools/smoke/test_h7_eof.py
+    # drives THIS file, so keep it short (10 s) and unambiguously browser-safe.
+    safe = os.path.join(MEDIA, "safe.ts")
+    if not os.path.exists(safe):
+        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc2=size=640x360:rate=25:duration=10", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=10", "-c:v", "libx264", "-preset", "ultrafast",
+                        "-profile:v", "main", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "96k", "-f", "mpegts", safe], check=True)
     # a short advert clip for GetNextAdv (v2.7.2.06 in-player advertising)
     ad = os.path.join(MEDIA, "ad.mp4")
     if not os.path.exists(ad):

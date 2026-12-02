@@ -1665,23 +1665,77 @@ async function openM3u() {
 async function runDiagnose() {
   const dv = $("#set-diag-value");
   if (dv) { dv.textContent = "…"; dv.classList.remove("ok", "bad"); }
+
+  /* H4 (round 44): /api/diagnose blocks for at least 6 s - the multicast probe
+     runs two 3 s passes (blind bind, then group bind) - and in the field far
+     longer: the RTSP probe alone allows 4 s to connect plus 3 s to read, the
+     media-port sweep adds 3 x 0.8 s, the head-end TCP check 4 s. The dialog
+     used to open only AFTER all of that resolved, so for up to ~20 s the only
+     feedback was a "…" inside one settings row the user is not looking at.
+     Measured here: 6.013 s, three runs in a row. Open the dialog first with a
+     pending row, then fill it when the answer lands. */
+  const m = $("#input-modal");
+  const f = $("#input-field");
+  m.hidden = false;
+  $("#input-title").textContent = t("diag_live_check", "بررسی پخش زنده");
+  const hp = $("#input-hint");
+  if (hp) { hp.hidden = false; hp.textContent = t("diag_running", "در حال بررسی…"); }
+  f.type = "hidden"; f.value = "";
+  const stale = $("#diag-list"); if (stale) stale.remove();
+  f.insertAdjacentHTML("afterend", '<div class="diag-list" id="diag-list"></div>');
+  const pendingList = $("#diag-list");
+  if (pendingList) {
+    const row = el("div", "diag-item");
+    row.appendChild(el("span", "mark", "…"));
+    const body = el("div");
+    body.appendChild(el("div", "nm", t("diag_running", "در حال بررسی…")));
+    body.appendChild(el("div", "hn", t("diag_running_hint",
+      "پروب مولتی‌کست چند ثانیه طول می‌کشد؛ پنجره را نبندید.")));
+    row.appendChild(body);
+    pendingList.appendChild(row);
+  }
+  const okP = $("#input-ok"), cancelP = $("#input-cancel");
+  okP.removeAttribute("data-i18n"); cancelP.removeAttribute("data-i18n");
+  okP.textContent = t("diag_running", "در حال بررسی…");
+  okP.onclick = () => closeDiag();
+  cancelP.textContent = t("cancel", "انصراف");
+  cancelP.onclick = () => closeDiag();
+
   let d = null;
   try { d = await (await fetch("/api/diagnose")).json(); }
-  catch (e) { if (dv) { dv.textContent = t("status_disconnected", "خطا"); dv.classList.add("bad"); } return; }
+  catch (e) {
+    if (dv) { dv.textContent = t("status_disconnected", "خطا"); dv.classList.add("bad"); }
+    /* keep the dialog open and say so inside it - silently reverting to just
+       the settings row is what made this look like a dead button */
+    if (pendingList) {
+      pendingList.innerHTML = "";
+      const row = el("div", "diag-item bad");
+      row.appendChild(el("span", "mark", "✗"));
+      const body = el("div");
+      body.appendChild(el("div", "nm", t("diag_failed", "بررسی ناموفق بود")));
+      body.appendChild(el("div", "hn", String((e && e.message) || e)));
+      row.appendChild(body);
+      pendingList.appendChild(row);
+    }
+    if (okP) okP.textContent = t("close", "بستن");
+    return;
+  }
   S.config = await cfg(); fillSettings();
-  const m = $("#input-modal"); m.hidden = false;
+  m.hidden = false;
   $("#input-title").textContent = t("diag_live_check", "بررسی پخش زنده");
-  const h = $("#input-hint");
-  if (h) {
-    h.hidden = false;
-    h.textContent = (d.server && d.server.address ? d.server.address : "") +
+  /* H4: reuse the modal and the hint already opened above - `m`, `f` and the
+     pending `#diag-list` exist from the pre-fetch half of this function, so
+     redeclaring them here was both a syntax error and a duplicate-id bug. */
+  if (hp) {
+    hp.hidden = false;
+    hp.textContent = (d.server && d.server.address ? d.server.address : "") +
       " · RTSP " + (d.server && d.server.rtsp_port) +
       " · MAC " + ((d.network && d.network.mac) || "-") +
       (d.unit ? " · " + t("unit_number", "شمارهٔ واحد") + " " + d.unit : "") +
       (d.protocol ? " · protocol=" + d.protocol : "");
   }
-  const f = $("#input-field");
   f.type = "hidden"; f.value = "";
+  const pend = $("#diag-list"); if (pend) pend.remove();
   f.insertAdjacentHTML("afterend", '<div class="diag-list" id="diag-list"></div>');
   const list = $("#diag-list");
   (d.checks || []).forEach(c => {
@@ -2010,7 +2064,14 @@ async function playItem(item, opts) {
   S._aoDone = false;
   S._hlsRecov = false;
   if (!(opts && opts.keepMode)) S.playerCtx.mode = "";
-  if (!(opts && opts.keepRetry)) { S.playerCtx.mcRetried = false; S.playerCtx.falls = 0; }
+  /* H8: endRetried belongs with mcRetried - it must survive the automatic
+     recovery chain (which passes keepRetry) but be cleared for any fresh,
+     user-initiated play, so zapping to the next channel gets its own single
+     ended-replay instead of inheriting the previous channel's spent one. */
+  if (!(opts && opts.keepRetry)) {
+    S.playerCtx.mcRetried = false; S.playerCtx.falls = 0;
+    S.playerCtx.endRetried = false;
+  }
   /* A4 (round 39): ask the backend for the CURRENT protocol and multicast
      liveness right now. /api/config is fetched at boot, and the multicast
      probe only runs when a channel list loads - so the ordering used to see
@@ -2220,6 +2281,22 @@ async function playItem(item, opts) {
     showPlayerError("video element error " + ((video.error && video.error.code) || "?"),
                     { decode: true });
   };
+  /* H8 (round 44): the main player had NO onended handler. Every onended in
+     this file belongs to the boot / welcome / background videos or to the
+     advert (playAd), and finishAd() clears the one it set. So when a live
+     channel's stream reached its end - ffmpeg writes #EXT-X-ENDLIST on a clean
+     exit, and the backend's H7 path now records why as well - the element
+     fired "ended", nothing listened, and the guest was left staring at a
+     frozen last frame with no message, no retry and no way to recover except
+     picking another channel. Route it through showPlayerError, which already
+     owns the whole recovery ladder. */
+  video.onended = () => {
+    clearTimeout(S._playW); clearTimeout(S._stallW);
+    if (S.ad) return;                      // playAd owns this case (finishAd)
+    if (S.cur !== "scr-player") return;    // the guest already left the player
+    showPlayerError(t("stream_ended",
+      "جریان این کانال تمام شد؛ سرچشمه دیگر داده نمی‌فرستد"), { ended: true });
+  };
   /* start watchdog: whatever the backend/ffmpeg/hls.js state is, if 20 s
      pass without a single frame the overlay MUST appear with the diagnosis
      (session error, codec, multicast probe) - a silently black screen is
@@ -2299,6 +2376,18 @@ async function showPlayerError(extra, opts) {
                                  keepHandshake: true, keepRetry: true });
     return;
   }
+  /* H8: the stream ENDED rather than failed. On a continuous live feed that
+     means the head-end stopped transmitting this channel (encoder restart,
+     IGMP state lost, the group going quiet between programmes), which is
+     usually transient - so replay the SAME source once before spending a
+     source fallback or showing the panel. `noAd` keeps the pre-roll advert
+     from running again on a replay of a channel the guest is already on. */
+  if (opts && opts.ended && !S.playerCtx.endRetried) {
+    S.playerCtx.endRetried = true;
+    playItem(S.playerCtx.item, { noAd: true, keepQueue: true, keepMode: true,
+                                 keepHandshake: true, keepRetry: true });
+    return;
+  }
   const q = (S.playerCtx && S.playerCtx.queue) || [];
   /* E1 (round 39): the field saw the error panel and THEN picture, because
      only ONE automatic fallback was allowed (`autoTried`) - with a 3-4 entry
@@ -2327,13 +2416,26 @@ async function showPlayerError(extra, opts) {
   if (ttl) {
     /* "Decoding video failed!" on a stream that delivered ZERO bytes blames
        the decoder for the network's sin (external review): say what really
-       happened when ffmpeg starvation is the story. */
+       happened when ffmpeg starvation is the story.
+       H8 (round 44): and a stream that ENDED is neither of those. The source
+       stopped sending (ffmpeg exits 0 and writes #EXT-X-ENDLIST), so blaming
+       the decoder here was doubly wrong - the detail line already carried the
+       honest "the stream ended" text while the headline above it said
+       "decoding failed". Match the backend's own wording too, since the panel
+       can also be reached from a later rung of the ladder that no longer has
+       opts.ended. */
     const blob = String(extra) + " " + String((mine && mine.error) || "");
-    ttl.textContent = /no-data|nothing for|stalled|source delivered/i.test(blob)
-      ? (S.lang === "fa"
+    if ((opts && opts.ended) ||
+        /source ended|end-of-file|تمام شد|دیگر داده نمی/i.test(blob)) {
+      ttl.textContent = t("stream_ended",
+        "جریان این کانال تمام شد؛ سرچشمه دیگر داده نمی‌فرستد");
+    } else if (/no-data|nothing for|stalled|source delivered/i.test(blob)) {
+      ttl.textContent = (S.lang === "fa"
          ? "داده‌ای از سرچشمه نرسید (شبکه/مولتی‌کست)!"
-         : "No data arrived from the source (network/multicast)!")
-      : t("decoding_video_failed", "Decoding video failed!");
+         : "No data arrived from the source (network/multicast)!");
+    } else {
+      ttl.textContent = t("decoding_video_failed", "Decoding video failed!");
+    }
   }
   const lines = [];
   lines.push("build " + ((S.config && S.config.build) || "?") +

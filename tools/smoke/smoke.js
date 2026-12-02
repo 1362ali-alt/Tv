@@ -361,9 +361,28 @@ async function main() {
   if (mode === "residential" && !/داخلی/.test(pkgs.join(" "))) {
     errors.push("the residential bouquets (domestic/satellite) are missing: " + JSON.stringify(pkgs));
   }
-  const pkg = doc.querySelector("#pkg-list .pkg-item");
+  /* H6 (round 44): this used to click ONE #pkg-list .pkg-item and then assert a
+     pre-roll advert. But renderNav() renders bouquets AND channels into the
+     same #pkg-list as .pkg-item - a bouquet row also carries .pkg-menu. So the
+     single click only drilled into the bouquet, no channel was ever played, and
+     GetNextAdv was never requested. The assertion then failed for a navigation
+     reason while the advert feature itself works. Drill in, then click a real
+     channel row (a .pkg-item WITHOUT .pkg-menu). */
+  const rowsOf = () => Array.from(doc.querySelectorAll("#pkg-list .pkg-item"));
+  const menuRows = () => rowsOf().filter(n => n.classList.contains("pkg-menu"));
+  const pkg = menuRows()[0] || rowsOf()[0];
   if (pkg) { pkg.click(); await sleep(2500); }
-  console.log("after package click, active =", active());
+  console.log("after bouquet click, active =", active(),
+    "| rows =", rowsOf().length, "| menus =", menuRows().length);
+  const chanRows = rowsOf().filter(n => !n.classList.contains("pkg-menu"));
+  if (chanRows.length) {
+    console.log("clicking channel:", JSON.stringify(chanRows[0].textContent.trim().slice(0, 30)));
+    chanRows[0].click();
+    await sleep(2500);
+  } else {
+    errors.push("the bouquet contained no playable channel row");
+  }
+  console.log("after channel click, active =", active());
   const video = doc.querySelector("#video");
   console.log("video src/currentSrc =", video && (video.currentSrc || video.src));
   console.log("player loading visible =", doc.querySelector("#player-loading").style.display);
@@ -460,10 +479,34 @@ async function main() {
     "| check row =", (doc.querySelector("#set-diag-value") || {}).textContent);
   const diagRow = doc.querySelector("#set-diag");
   if (diagRow) {
-    diagRow.click(); await sleep(4000);
-    const rows = Array.from(doc.querySelectorAll("#diag-list .diag-item"));
-    console.log("[diag] dialog hidden =", doc.querySelector("#input-modal").hidden,
-      "| rows =", rows.length, "|", rows.map(n => n.textContent.trim().slice(0, 46)).join(" || "));
+    diagRow.click();
+    /* H4 (round 44): the dialog must open IMMEDIATELY, not after the call
+       resolves. /api/diagnose blocks >= 6 s here (two 3 s multicast probe
+       passes) and much longer in the field, and the old code showed nothing
+       but a "..." in a settings row for all of it. Assert the immediate open
+       separately from the eventual content. */
+    await sleep(400);
+    const openedFast = !doc.querySelector("#input-modal").hidden;
+    const pendingRow = doc.querySelector("#diag-list .diag-item");
+    console.log("[diag] opened within 400 ms =", openedFast,
+      "| pending row =", pendingRow ? pendingRow.textContent.trim().slice(0, 34) : "(none)");
+    if (!openedFast) errors.push("the live-playback check did not open its dialog immediately (H4)");
+    if (!pendingRow) errors.push("the live-playback check showed no progress row while waiting (H4)");
+
+    /* Now wait for the real answer. Poll instead of a fixed sleep: a fixed
+       4000 ms was shorter than the 6 s the call actually takes, which is why
+       this test reported four errors that were timing, not behaviour. */
+    let rows = [];
+    for (let i = 0; i < 40; i++) {
+      await sleep(1000);
+      rows = Array.from(doc.querySelectorAll("#diag-list .diag-item"));
+      const done = rows.length > 1 ||
+        rows.some(n => /GetLiveTV|فهرست کانال|network_adapter|کارت شبکه/.test(n.textContent));
+      if (done) break;
+    }
+    console.log("[diag] settled after ~" + rows.length + " rows | dialog hidden =",
+      doc.querySelector("#input-modal").hidden,
+      "|", rows.map(n => n.textContent.trim().slice(0, 46)).join(" || "));
     if (doc.querySelector("#input-modal").hidden) errors.push("the live-playback check did not open its dialog");
     if (!rows.length) errors.push("the live-playback check reported nothing");
     if (!rows.some(n => /GetLiveTV|فهرست کانال/.test(n.textContent))) {
@@ -514,8 +557,22 @@ async function main() {
     if (!mpkgs.some(x => /داخلی/.test(x)) || !mpkgs.some(x => /ماهواره/.test(x))) {
       errors.push("playlist groups are not used as packages: " + JSON.stringify(mpkgs));
     }
+    /* H6 again: "ماهواره" is a BOUQUET row, so clicking it opens its channel
+       list - it never starts playback. Assert on a real channel row inside it. */
     const mp = Array.from(doc.querySelectorAll("#pkg-list .pkg-item")).find(n => /ماهواره/.test(n.textContent));
     if (mp) { mp.click(); await sleep(2200); }
+    const mRows = Array.from(doc.querySelectorAll("#pkg-list .pkg-item"));
+    const mChan = mRows.find(n => !n.classList.contains("pkg-menu"));
+    console.log("[m3u] bouquet opened:", active(), "| rows =", mRows.length,
+      "| channel rows =", mRows.filter(n => !n.classList.contains("pkg-menu")).length,
+      "|", JSON.stringify(mRows.map(n => n.textContent.trim().slice(0, 20))));
+    if (!mChan) {
+      errors.push("the playlist bouquet contained no channel row: " + JSON.stringify(mRows.map(n => n.textContent.trim())));
+    } else {
+      console.log("[m3u] clicking channel:", JSON.stringify(mChan.textContent.trim().slice(0, 30)));
+      mChan.click();
+      await sleep(2600);
+    }
     const msrc = ((doc.querySelector("#video") || {}).src || "");
     console.log("[m3u] satellite bouquet player =", active(), "| src =", msrc.slice(0, 100),
       "| channel badge =", (doc.querySelector("#ch-name") || {}).textContent);

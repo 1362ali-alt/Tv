@@ -1918,7 +1918,9 @@ def diagnose():
         media_ok = any(m.endswith(":open") for m in mp)
         chk("media_ports", media_ok, " ".join(mp),
             "" if media_ok else
-            ("پورت کنترل 8030 باز است ولی پورت‌های رسانه باز نیستند: فیلترینگ سطح "
+            # H5: name the control port that was actually configured, not 8030.
+            (("پورت کنترل %s باز است ولی پورت‌های رسانه باز نیستند: فیلترینگ سطح "
+              % (SETTINGS.get("server_port") or 8030)) +
              "شبکه (VLAN رسانه / ACL سوئیچ / ثبت MAC در سرور رسانه). این مورد دیگر "
              "نه تقصیر برنامه است نه فایروال ویندوز؛ متن آمادهٔ ticket برای مدیر "
              "شبکه/پاردیک در README پورتابل آمده است."))
@@ -1932,11 +1934,23 @@ def diagnose():
                                       ",".join(TIMESHIFT["hits"])))[:160],
             "")
     else:
+        # H5 (round 44): report the host/port that was ACTUALLY probed. The hint
+        # used to print the literal http://10.21.0.10:8060/ while the probe
+        # resolves both from server_settings, so on any non-default install it
+        # pointed the user at a machine nobody had just tested.
+        tbase = TIMESHIFT.get("base") or timeshift_base()
+        thostport = tbase.replace("http://", "").rstrip("/")
+        if tbase:
+            tshint = ("پورت timeshift هداند باز است ولی قالب HLS/timeShift کشف نشد. "
+                      "نشانی %s را در مرورگر باز کنید و عکسش را بفرستید؛ همین پرسش "
+                      "در متن پاردیک هم هست." % tbase)
+        else:
+            tshint = ("نشانی timeshift هداند معلوم نیست: نه دست‌دادن انجام شده و نه "
+                      "server_ip تنظیم شده است؛ اول اتصال به هداند را برقرار کنید.")
         chk("timeshift_http", False,
-            ("8060 root: %s" % (TIMESHIFT["root"] or "not probed"))[:160],
-            "پورت 8060 هداند باز است ولی قالب HLS/timeShift کشف نشد. نشانی "
-            "http://10.21.0.10:8060/ را در مرورگر باز کنید و عکسش را بفرستید؛ "
-            "همین پرسش در متن پاردیک هم هست.")
+            ("%s root: %s" % (thostport or "8060?",
+                              TIMESHIFT["root"] or "not probed"))[:160],
+            tshint)
         if time.time() - TIMESHIFT["at"] > 300:
             probe_timeshift_background()
 
@@ -2294,13 +2308,31 @@ def ffmpeg_has_x264():
     return has
 
 
-# Codec banners MSE can never play from a copied TS. The live-TS banner
-# carries codec name + profile ("h264 (High 10)") but NO pix_fmt, so the
-# yuv* alternatives of the external draft were dead code and are dropped;
-# profile markers stay because they DO appear in the parentheses.
+# Codec banners MSE can never play from a copied TS.
+#
+# H2 (round 44): the comment that used to sit here claimed the banner carries
+# "codec name + profile but NO pix_fmt", and the yuv* patterns were deleted as
+# dead code on that basis. The premise is wrong. _drain() passes _maybe_escalate()
+# the WHOLE stderr line, and ffmpeg prints the pixel format after the first
+# comma on that same line:
+#   Stream #0:0[0x100]: Video: h264 (High 4:4:4 Predictive) ([27][0][0][0] /
+#   0x001B), yuv444p(progressive), 640x360 [SAR 1:1 DAR 16:9], 25 fps, ...
+# Only the piece captured into self.codec (up to that comma) lacks the pix_fmt.
+# So both markers are matched: profile names AND pixel formats. Matching the
+# pixel format is the stronger test, because MSE decodes 8-bit 4:2:0 only - an
+# encoder that labels a 4:4:4 stream with a profile name we did not enumerate
+# is still caught.
+#
+# H1 (round 44): "High 4:4:4 Predictive" was missing from this list entirely.
+# It is not MSE-decodable, so such a source was copied into HLS and the browser
+# died with MEDIA_ERR_DECODE (error 3) while _maybe_escalate stayed silent -
+# the one failure the escalation exists to prevent. Reproduced against the real
+# ffmpeg with tools/mock_media/test.ts, which is yuv444p/High 4:4:4 Predictive.
+# yuvj420p is deliberately NOT listed: it is 8-bit 4:2:0 full range and plays.
 BAD_VIDEO_RE = re.compile(
     r"hevc|h265|mpeg2video|mpeg1video|vc1|wmv\d|msmpeg4|mpeg4|"
-    r"High 10|Hi422|4:2:2", re.I)
+    r"High 10|Hi422|Hi444|4:2:2|4:4:4|"
+    r"yuv422p|yuv444p|yuv420p1[02]le|yuv422p1[02]le|yuv444p1[02]le", re.I)
 STALL_SECS_MC = 25
 # Field 2026-11-30: on this head-end a multicast group starts flowing only
 # ~45-60 s AFTER the first IGMP join (switch/head-end group activation). The
@@ -2689,26 +2721,44 @@ def fw_spawn_uac():
 # Windows client can play WITHOUT any VLAN/registration change - so discover
 # the url template empirically and, once found, inject it as each channel's
 # hlsUrl (the picker prefers hls, hls.js plays it natively).
-TIMESHIFT = {"tmpl": "", "at": 0.0, "root": "", "hits": []}
+TIMESHIFT = {"tmpl": "", "at": 0.0, "root": "", "hits": [], "base": ""}
 TS_PATH_CANDIDATES = (
     "msrec/{n}.m3u8", "msrec/{n}/index.m3u8", "msrec/{n}/now.m3u8",
     "hls/{n}.m3u8", "live/{n}.m3u8", "{n}.m3u8",
 )
 
 
+def timeshift_base():
+    """The live-as-timeshift root the probe actually uses, as a single source of
+    truth. H5 (round 44): the diagnose hint used to hardcode
+    "http://10.21.0.10:8060/" while probe_timeshift_background() resolved the
+    host from server_settings.timeshiftServerIp (falling back to
+    SETTINGS.server_ip) and the port from timeshiftServerPort (falling back to
+    8060). On any install whose head-end is not the factory default the hint
+    therefore sent the user to a DIFFERENT machine than the one that had just
+    been probed. RecPlayerActivity.playRecProg:307 is the APK authority for the
+    timeshiftServer* precedence: http://{timeshiftServerIp}:{timeshiftServerPort}/{url}.
+    Returns "" when no host is known yet (nothing has been probed and the
+    handshake produced no settings), so callers can say "not probed". """
+    st = CONNECTION.state().get("server_settings") or {}
+    ip = str(st.get("timeshiftServerIp") or SETTINGS.get("server_ip") or "").strip()
+    if not ip:
+        return ""
+    try:
+        port = int(st.get("timeshiftServerPort") or 8060)
+    except Exception:
+        port = 8060
+    return "http://%s:%d/" % (ip, port)
+
+
 def probe_timeshift_background():
     def run():
         try:
             TIMESHIFT["at"] = time.time()
-            st = CONNECTION.state().get("server_settings") or {}
-            ip = str(st.get("timeshiftServerIp") or SETTINGS.get("server_ip") or "")
-            try:
-                port = int(st.get("timeshiftServerPort") or 8060)
-            except Exception:
-                port = 8060
-            if not ip or not port:
+            base = timeshift_base()
+            if not base:
                 return
-            base = "http://%s:%d/" % (ip, port)
+            TIMESHIFT["base"] = base
             try:
                 with urllib.request.urlopen(base, timeout=2) as r:
                     TIMESHIFT["root"] = "/ -> HTTP %s %r" % (
@@ -3214,6 +3264,27 @@ class StreamSession(object):
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
+    def finalise_playlist(self):
+        """H7 (round 44): append #EXT-X-ENDLIST once the source really is over.
+
+        ffmpeg's HLS muxer only writes ENDLIST when *it* finishes the file
+        cleanly; when the session dies underneath it the playlist stays
+        open-ended, and an HLS client then treats a dead session as a live
+        stream that is merely slow - it keeps polling a manifest that can never
+        advance. Marking the end lets a player that already holds the playlist
+        stop on a clean "ended" instead of spinning forever."""
+        try:
+            with open(self.playlist, "rb") as f:
+                data = f.read()
+            if b"#EXT-X-ENDLIST" in data:
+                return
+            if data and not data.endswith(b"\n"):
+                data += b"\n"
+            with open(self.playlist, "wb") as f:
+                f.write(data + b"#EXT-X-ENDLIST\n")
+        except OSError:
+            pass
+
     def newest_media(self):
         """mtime of the freshest playlist/segment - the heartbeat of a
         session. No file at all -> None."""
@@ -3235,16 +3306,41 @@ class StreamSession(object):
         """Record a hard failure when ffmpeg exited non-zero (bad source), and
         give a session that died mid-watch one automatic restart (a flaky
         RTSP hop must not strand the viewer on an error banner)."""
-        if self.proc is not None and self.proc.poll() not in (None, 0):
-            if not os.path.exists(self.playlist):
-                self.error = "ffmpeg exit %s %s" % (
-                    self.proc.poll(), " | ".join(list(self.log)[-4:]))
-            if (not self.restarting and self.restarts < 2
-                    and time.time() - self.last_use < 60):
+        rc = self.proc.poll() if self.proc is not None else None
+        if rc is not None:
+            # ffmpeg has exited. H7 (round 44): this branch used to be guarded by
+            # `poll() not in (None, 0)`, i.e. it only ever looked at NON-ZERO
+            # exits. A CLEAN exit - code 0, which is what a head-end that stops
+            # transmitting produces, and what any finite source produces - then
+            # fell through BOTH branches: this one was skipped by the `!= 0`
+            # test and the `elif self.alive()` stall watchdog was skipped
+            # because alive() is false once poll() returns anything. The result
+            # was a session sitting alive=false / error=null / restarts=0 with
+            # an open-ended playlist, so the viewer got a frozen picture and an
+            # endless spinner with nothing to explain it - exactly the field
+            # complaint this watchdog exists to prevent.
+            watching = time.time() - self.last_use < 60
+            if not self.restarting and self.restarts < 2 and watching:
                 self.restarts += 1
                 self.restarting = True
                 threading.Thread(target=self._restart, daemon=True,
                                  name="ff-restart").start()
+            elif watching:
+                if rc == 0 and os.path.exists(self.playlist):
+                    self.finalise_playlist()
+                if not self.error:
+                    if rc == 0:
+                        self.error = ("source ended: the stream reached "
+                                      "end-of-file (ffmpeg exit 0) - the "
+                                      "head-end stopped sending this channel")
+                    elif not os.path.exists(self.playlist):
+                        self.error = "ffmpeg exit %s %s" % (
+                            rc, " | ".join(list(self.log)[-4:]))
+                    else:
+                        self.error = ("ffmpeg exited %s after playing: the "
+                                      "source stopped mid-watch" % rc)
+                CONNECTION.note("stream %s: dead (exit %s) - %s"
+                                % (self.key, rc, self.error or "no restart left"))
         elif self.alive():
             # field 2026-11-30: a cold multicast group on this head-end can
             # take ~45-60 s after the FIRST join before it flows; the 25 s
