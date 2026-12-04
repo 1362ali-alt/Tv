@@ -204,6 +204,12 @@ def main():
             body = e.read(800).decode("utf-8", "replace")
             status = e.code
         print("  /stream/play answered %s in %.1fs" % (status, time.time() - t0))
+        if status != 200 and body.strip():
+            # N6 (round 49 audit): `body` was captured on both paths and then
+            # never used - the one thing that explains an unexpected status was
+            # thrown away. Show it only when the answer is not a success, so the
+            # passing case stays as quiet as it was.
+            print("    response body: %s" % body.strip()[:300])
         with urllib.request.urlopen("%s/api/streams" % BASE, timeout=10) as r:
             streams = json.loads(r.read().decode("utf-8", "replace"))
         mine = [x for x in streams if x.get("source") == src]

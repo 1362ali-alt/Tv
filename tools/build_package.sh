@@ -71,6 +71,7 @@ if [ "$MODE" = "source" ]; then
        tools/smoke/test_p4_stale_error.py \
        tools/smoke/test_slim_boot.js \
        tools/smoke/test_m2_reconnect.py tools/smoke/test_m4_epg_id.py \
+       tools/smoke/test_n1_proxy_scheme.py \
        tools/smoke/package.json tools/smoke/package-lock.json \
        "$STAGE/PARDIK-SOURCE/smoke/" 2>/dev/null || true
     cat > "$STAGE/PARDIK-SOURCE/TESTING.txt" <<'TEOF'
@@ -157,6 +158,25 @@ No head-end, no ffmpeg and no Windows are needed for the unit/wire tests.
    real six-programme guide for liveId=1 - the guard must not over-reach. It runs
    its own mock instance on a free port (MOCK_PORT), so it needs nothing started
    by hand.
+
+9. The fetch-boundary audit (no server needed; it starts its own):
+       python3 smoke/test_n1_proxy_scheme.py
+   39 assertions. /proxy?url= and /stream/play?src= used to pass a caller-supplied
+   URL straight to urllib, and classify() has no file:// branch, so a local file
+   URL fell through to its "http" default and was fetched: file:///…/canary.m3u8
+   answered 200 WITH THE FILE'S OWN BYTES. Both routes are now behind a scheme
+   allowlist (http/https for the proxy, plus udp/rtp/rtsp for playback).
+   The test proves both directions, because a security gate that quietly breaks
+   playback is worse than no gate: nine legitimate source forms must still be
+   allowed - including the field head-end's single-slash "udp:/@224.3.0.3:10003",
+   which is why the gate runs AFTER norm_media_url() - while ten hostile ones
+   (file, data, ftp, gopher, javascript, empty, relative) are refused; a real
+   http playlist and segment must still proxy, the segment byte-for-byte; and
+   canary bytes must appear in no response. It also covers the same hole through
+   the playlist-import URL, the None-vs-missing response status that used to
+   answer "%d format: a real number is required, not NoneType", and the
+   /api/raw + /api/img path parameters, where the URLs built for the values the
+   page really sends are asserted byte-identical to the pre-fix strings.
 
 DEFECTS_R39.md is the register: every item cites the decompiled class and line
 it came from and the file:line it was fixed in, including the ones that were

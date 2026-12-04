@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Mock of the PARDIK/DEXIN IPTV manager server (10.21.0.10:8030 contract).
 Used ONLY for local testing of the Windows client. Not shipped behaviour."""
-import os
 import json, os, time, re, socket, subprocess, threading
 import base64, hashlib, struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -990,7 +989,8 @@ if __name__ == "__main__":
     ensure_media()
     # tiny png for images
     if not os.path.exists(os.path.join(HERE, "mock_img.png")):
-        import base64
+        # N6 (round 49 audit): base64 is imported at module level, so the
+        # redundant local `import base64` here only shadowed it.
         open(os.path.join(HERE, "mock_img.png"), "wb").write(base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="))
     threading.Thread(target=announce_loop, daemon=True, name="udp-announce").start()

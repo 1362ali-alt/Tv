@@ -1650,3 +1650,341 @@ Three pieces of direct evidence that M2 is live and safe, beyond the argv captur
   freeze-then-self-recover (P2-A) or as an error screen until restart (P4). M1
   removes one cause of "this channel never works", but the field box is the only
   place the remaining one can be identified.
+
+## M. Round 49 — a super-expert audit of the port's own code
+
+The instruction was to review our own software as an outside expert would,
+**list** what is wrong, and apply **only** the fixes that cannot harm execution.
+Those are two different duties and they are kept apart below: every finding is
+recorded, and each one says plainly whether it was applied or deliberately left
+alone.
+
+Defect ids this round are **N1–N7**. The prefix changed because round 48 used
+M1–M4 for its defect ids and §M is this section; `N` keeps the two readable in
+the same document.
+
+Method, in the order it was run:
+
+1. **Static baseline.** `node --check` over every tracked `.js`, `bash -n` over
+   every tracked shell script, `pyflakes` over every tracked `.py`. All three
+   were clean apart from the pyflakes findings listed in M5/M6.
+2. **Boundary audit.** Every route that accepts a caller-supplied URL or path
+   was traced to the syscall that finally consumes it. That is where N1, N1b
+   and N7 live.
+3. **Empirical proof, not reading.** Each claim below was reproduced against a
+   live backend on :8799 with a canary file, or against a purpose-built
+   attacker-controlled origin. Where a plausible attack did *not* work, that is
+   recorded too (M6) — a negative result that was measured is worth as much as a
+   positive one, because it stops the next auditor re-deriving it.
+4. **Resource and concurrency audit**, then the same for the page (M8).
+5. **Full regression** after every edit (M9).
+
+The single most important structural fact found this round: **N1 and N2 had to
+be fixed together.** N2's crash was the only thing preventing the non-playlist
+half of N1 from disclosing files. Fixing N2 first, or alone, would have turned a
+latent hole into a working one.
+
+### M1. N1 — the fetch proxy had no scheme allowlist (applied)
+
+`GET /proxy?url=` (`do_GET` → `_proxy`) and `GET /stream/play?src=` (`_stream`)
+handed a caller-supplied URL straight to `urllib.request.urlopen`, and in the
+`/stream/play` case also to ffmpeg. `classify()` has branches for `rtsp://`,
+`udp://`/`rtp://`, `.m3u8` and `.ts` — and **no branch for `file://`**, so a
+local-file URL falls through to its `"http"` default and is fetched anyway.
+Python's default opener ships `FileHandler`, `DataHandler` and `FTPHandler` next
+to the HTTP one, so the scheme decides which handler runs.
+
+Measured on a live backend, before the fix:
+
+| request | before | meaning |
+| --- | --- | --- |
+| `/proxy?url=file:///tmp/canary.m3u8` | **200 + the file's own bytes** | working local-file disclosure |
+| `/proxy?url=file:///tmp/canary.txt` | 500 `%d format: … not NoneType` | read succeeded, crashed later (N2) |
+| `/proxy?url=data:text/plain,hello` | 500, same | payload reached the reader |
+| `/stream/play?src=file:///…` | 500, same | same path, via ffmpeg's branch too |
+
+Confirmed separately, in-process on Python 3.11.2: `urlopen("file://…")` returns
+an `addinfourl` with `status=None` **and** `code=None`, `urlopen("data:…")`
+returns the payload bytes, and `FTPHandler` is present in
+`build_opener().handlers`.
+
+Severity, stated without inflation: the listener binds `127.0.0.1` by default
+(`IPTV_HOST`, and `install/launch.ps1:330` pins it explicitly), so this was never
+LAN-exposed. It is a **confused deputy**: the kiosk browser renders
+head-end-pushed advertising, and anything able to make a same-origin fetch from
+that browser could ask *our* backend to read the local disk — where the settings,
+the device MAC and `backend.log` all live. `/stream/play` widened it, because
+ffmpeg reads `file://` just as readily as urllib does.
+
+Fix: `PROXY_SCHEMES` (`http`, `https`) and `PLAYBACK_SCHEMES` (plus `udp`,
+`rtp`, `rtsp`) with a `playable_scheme()` gate at both entry points — 403 from
+`/proxy`, 400 from `/stream/play`, each logged with the refused value.
+
+Two details that decided the implementation:
+
+* **The gate runs after `norm_media_url()`, never on the raw string.** The field
+  head-end once sent `udp:/@224.3.0.3:10003` with one slash; gating the raw value
+  would have rejected exactly the channel that normalisation exists to rescue.
+  That case is an assertion in the test, not a comment.
+* `/proxy` is deliberately **narrower** than `/stream/play`: a proxy has no
+  business being asked for `udp://`, while the playback route must accept it.
+
+Why this cannot break playback: the shipped app contains **zero** `file://`
+references; `iptvUrl()` always yields `http://…` (it either passes an http(s) URL
+through or builds one from `server_ip`/`server_port`); local assets go through
+the separate `/assets/img/` route; and boot videos and adverts come from
+`GetAdvVideoEM`/`GetAdvImage` through `iptvUrl()`.
+
+### M2. N1b — the same hole through the playlist-import URL (applied)
+
+`refresh_m3u()` is a second caller-supplied URL that reaches `http_get()`, which
+has no scheme policy of its own. The function already separates the two cases on
+purpose — `url` is the **network** playlist, `path` is the **local** file
+(`os.path.expanduser`'d on the next branch) — so requiring http(s) for `url`
+removes no capability: a local playlist belongs in `path`, and `path` is left
+completely untouched. The refusal is reported in the playlist's own `error`
+field, where the Settings page already shows it, and names the field to use
+instead.
+
+### M3. N2 — `hasattr` is not "has a value" (applied)
+
+Two sites read a response status as
+
+```python
+code = r.status if hasattr(r, "status") else r.code      # _proxy_http
+return data, ctype, r.status if hasattr(r, "status") else 200   # http_get
+```
+
+`hasattr()` only covers a **missing** attribute. For `file://` and `data:` URLs
+the attribute is present and set to `None`, so `None` flowed on into
+`send_response(None)` and into `%d`, producing
+`"%d format: a real number is required, not NoneType"` — a 500 with a message
+that describes Python's formatting, not the caller's mistake.
+
+Both sites now use `getattr(r, "status", None) or getattr(r, "code", None) or 200`
+and cast to `int`. Measured inputs and results: `file://` → 200, a real HTTP 200
+→ 200, an `HTTPError` → 404 (it carries **both** `status` and `code` as 404, so
+the old branch worked there and still does).
+
+The dead `clen = r.headers.get("Content-Length")` next to it was removed. The
+body is sent `Transfer-Encoding: chunked`, and RFC 7230 forbids sending
+`Content-Length` alongside it, so the variable could never have been used — it
+only implied otherwise. That was also pyflakes' complaint at the old line 5008.
+
+### M4. N3 — an empty `src` produced a misleading 502 (applied, free with N1)
+
+`/stream/play?src=` with nothing in it reached `urlopen(Request(""))` and
+answered `502 <urlopen error …>`, which reads as "the head-end failed" when in
+fact nothing was ever asked of it. The N1 gate turns it into an honest 400 that
+names the reason. The page never sends an empty source — `mediaSrc()` is only
+reached behind `if (!url) return;` / `if (!src) return;` guards — so this was a
+probe-shaped input, but a 400 is the correct answer to it either way.
+
+### M5. N4 — the multicast probe spawns an unbounded thread per call (**listed, NOT applied**)
+
+`schedule_multicast_probe()` ends with
+`threading.Thread(target=run, daemon=True, name="mc-probe").start()` and has **no
+in-flight guard of any kind** — no lock, no "already running" flag, no cap on
+concurrent probes. Worse for the exposure: its 120-second cache is skipped
+whenever `force=True`, and one of its two callers (`StreamSession` startup) passes
+`force=True`, so **every first attempt at a multicast channel spawns a fresh
+probe**. Each probe runs `_multicast_probe(url, secs=3.0)` in **two** bind styles
+over up to three groups — up to ~18 s per thread — and each one is a real IGMP
+join competing for the same traffic. Rapid channel-zapping on a multicast
+deployment therefore accumulates concurrent receivers, each stealing packets from
+the others, which is precisely the condition that makes a marginal HD feed drop.
+
+**Why it is not applied.** Any in-flight guard changes *when* a probe result
+arrives, and two shipped behaviours are pinned to that timing: M1's per-group
+verdict (`mcGroupState()` reads `MULTICAST["groups"]` inside a 600 s window) and
+`MC_FIRST_GRACE`'s cold-group warm-up, which round 46 tuned against field
+captures of a group that starts flowing 45–60 s after the first join. Suppressing
+or serialising probes could make a channel look dead during warm-up — the exact
+failure M1 was written to remove. The instruction was to apply only what cannot
+harm execution; this one can. It is recorded here, it is the same cost noted in
+L7, and the safe shape of a fix would be a single global `mc-probe` worker with a
+queue and a coalescing key, validated against the warm-up captures on the field
+box rather than in this sandbox.
+
+### M6. N7 — `/api/raw` and `/api/img` append a caller string to the head-end address (applied)
+
+`api_get_raw(path)` builds `SETTINGS.address() + path`, and both routes passed a
+query parameter straight in. Since `address()` ends with `host:port`, the appended
+string is a **URL fragment**, not a filename, and is interpreted as one.
+
+The obvious escalation was tested and **does not work** — recorded so nobody has
+to re-derive it. With an attacker-controlled origin listening on :47723:
+
+```
+GET /api/raw?path=@127.0.0.1:47723/stolen
+  urlsplit("http://127.0.0.1:8030@127.0.0.1:47723/stolen")
+      -> host='127.0.0.1' port=47723        # the host substitution IS real
+  actual request -> 502 "<urlopen error [Errno -2] Name or service not known>"
+```
+
+`http.client`, unlike `urlsplit`, does **not** strip userinfo: it tries to resolve
+the literal name `127.0.0.1:8030@127.0.0.1` and fails. Arbitrary-host SSRF is
+therefore not reachable through this endpoint. `//host:port/x` likewise stays a
+*path* on the configured head-end (404), because `address()` already contributed
+the `//`. Control characters and spaces are refused by the stdlib itself
+(`InvalidURL: URL can't contain control characters`), so header injection was
+never open either.
+
+What *was* open, and is now closed: `path=../../../etc/passwd` — urllib sends
+dot-segments verbatim without normalising them, so this walks off
+`/iptv2/manager/` on the head-end — and `path=x?admin=1`, which injects a query
+string into that request. Both are confined to a server this box is already
+configured to talk to, which is why this is hardening rather than an incident.
+
+Fix: `safe_headend_path()` refuses an empty value, a leading `@`, a leading `//`,
+a `#` fragment and any `..` segment. `/api/img` also refuses `?`, because the
+page's `imgUrl()` only ever passes an asset path like `res/adv/a113.png`.
+`/api/raw` keeps `?` — fetching `/iptv2/GetLiveTV?mac=…` is the entire point of a
+raw diagnostic endpoint, and gutting it would be a regression in usefulness for
+no security gain.
+
+Two verification points that made this safe to apply:
+
+* For every value the page actually sends, the built URL is **byte-identical** to
+  the pre-fix string (`"/iptv2/manager" + safe == "/iptv2/manager/" + rel`),
+  asserted per value in the test rather than assumed.
+* `/api/raw` has **exactly one reference in the whole repository — its own route
+  definition.** Nothing calls it: not the page, not a test, not `launch.ps1`, not
+  the docs. Deleting it would have been provably harmless, but gating it was
+  chosen as the strictly less destructive option, so a field technician keeps the
+  diagnostic. It still returns 200 and 4337 bytes of real channel list for
+  `/iptv2/manager/GetLiveTV?mac=…`.
+
+### M7. N6 — dead and duplicated imports, and a discarded diagnostic (applied)
+
+`tools/mock_iptv_server.py` imported `os` twice (a standalone `import os`
+immediately above the grouped import that also names it) and re-imported
+`base64` locally inside `__main__` where the module-level import was already in
+scope. Both duplicates removed. The `base64` branch was then **executed** rather
+than merely compiled — the literal decodes to 70 bytes with a valid PNG magic —
+because that branch only runs when `mock_img.png` is absent, and `mock_img.png`
+is a tracked file that the normal path never deletes.
+
+`tools/smoke/test_p2_hd_dropout.py` captured the first 800 bytes of the
+`/stream/play` response on both the success and the `HTTPError` branch and then
+never used it: the one thing that explains an unexpected status was thrown away.
+It is now printed, but only when the status is not 200, so the passing case stays
+as quiet as it was.
+
+pyflakes over the shipped code and the harness went from 15 findings to **0**.
+
+The 11 remaining findings all sit in `analysis/*.py` and were **deliberately left
+alone**. Those scripts are the verbatim record of how the APK evidence was
+produced (`analysis/java_src`, the ARSC dumps); they are not shipped, not run by
+the regression, and not executed on any customer machine. `decompile.py` really
+does leave `AnalyzeAPK`/`AnalyzeDex` unused — it works through `DEX` directly —
+and `res_map.py` really does import `os, json, re` and use none of them, because
+it is an exploratory probe that only prints. Rewriting an evidence record to
+satisfy a linter trades a real property (provenance) for a cosmetic one.
+
+### M8. Audited and found correct — so this ground is not re-walked
+
+Each of these was checked because it is where this class of bug usually hides,
+and each is **not** a defect:
+
+* **Discovery threads.** `DISCOVERY_MAX_THREADS = 180` with the
+  `thread N/180` log line is a deliberate port of the APK's own
+  `BaseApplication.startServerIpThread()` bound (`serverIpTimes < 180`), not an
+  unbounded leak.
+* **Log growth.** `append_log()` rotates `backend.log` to `.old` past 900 KB.
+* **Exception discipline.** Zero bare `except:` in the backend. 45
+  `except …: pass` blocks are the documented "a dead console must not kill the
+  thread" pattern, not swallowed errors.
+* **Thread hygiene.** All 11 `threading.Thread(...).start()` sites pass
+  `daemon=True`; nothing keeps the process alive on exit.
+* **Session creation race.** `StreamEngine.ensure()` takes `self.lock` around the
+  whole check-create-or-reuse sequence *including* `s.start()`, and
+  `schedule_multicast_probe()` hands the slow work to its own thread — so holding
+  the lock does not serialise startup behind an 18 s probe.
+* **Segment traversal.** `/stream/seg/<key>/<name>` anchors the key to
+  `[0-9a-f]{16}` and passes the rest through `os.path.basename()`. The 502 my
+  first traversal probe returned was not a near-miss: the key failed the regex,
+  so the request fell through to `/stream/play` with an empty `src` — which is
+  how N3 was found.
+* **Client disconnect.** `_pump()` swallows the write error and always terminates
+  the chunked body in a `finally`.
+* **Network timeouts.** Every `urlopen`/`create_connection` is bounded;
+  `socket.create_connection((…), 0.4)` takes its timeout positionally. The one
+  socket without `settimeout` is `detect_local_ip()`'s UDP `connect()` to
+  `10.255.255.255:1` — the standard source-address-selection idiom, which sends
+  no packets and cannot block, and is wrapped in `try/except/finally`.
+* **Head-end scheme injection.** `SETTINGS.address()` hardcodes
+  `"http://%s:%s"`, so a hostile `server_ip` cannot introduce a different scheme.
+* **Page timers and listeners.** 11 `setInterval` against 23 `clearInterval`,
+  every handle stored on `S.<name>`; the `keydown`, `error` and `load` listeners
+  are all registered once at top level of the IIFE, not inside a repeatedly
+  called function. (A first, indentation-blind pass appeared to place the
+  `window.addEventListener("error", …)` inside `showPlayerError()`, which would
+  have accumulated a handler per error on a 24/7 box — checked at column zero and
+  rejected.)
+
+### M9. Verification
+
+New harness: **`tools/smoke/test_n1_proxy_scheme.py` — 39 assertions**, covering
+the scheme gate as a unit (9 legitimate values that must pass, including the
+single-slash `udp:/@…`; 10 hostile values that must be refused; the narrower
+`/proxy` policy), N2's integer status for `file://`, a real 200 and a real 404,
+N1b's three cases (refused `url`, still-working `url`, untouched `path`), N7's
+refusals and its byte-identical URL reconstruction, and end-to-end HTTP through
+the real `Handler`. The end-to-end half asserts **both** directions: canary bytes
+must not appear in any response, and a legitimate http(s) playlist and segment
+must still proxy — the segment byte-for-byte.
+
+Full regression, all green, backend :8799 residential + :8800 hotel against the
+mock head-end on :8030 with `protocol=mscore`:
+
+| harness | result |
+| --- | --- |
+| `test_n1_proxy_scheme.py` | **39 passed, 0 failed** (new) |
+| `test_picker.js` | **48 PASS, 0 FAIL** |
+| `test_ws.py` | **58 PASS / 0 FAIL** |
+| `test_p1_vlc_dedupe.py` | **PASS 29, FAIL 0** |
+| `test_m2_reconnect.py` | **21 passed, 0 failed** |
+| `test_p2_hd_dropout.py` | **PASS 21, FAIL 0** |
+| `test_m4_epg_id.py` | **19 passed, 0 failed** |
+| `test_p4_stale_error.py` | **PASS 11, FAIL 0** |
+| `test_p3_start_latency.py` | **PASS 7, FAIL 0** |
+| `test_h7_eof.py` | **H7 PASS** |
+| `test_h8_ended.js` | **H8 PASS** |
+| `test_ad.js` | exit 0 |
+| `test_slim_boot.js` | **ALL PASS** |
+| `test_p1_vlc_spawn.js` | **ERRORS (0)**, self-terminating |
+| `smoke.js` residential | **ERRORS (0)**, the same 10 named skips |
+| `smoke.js` hotel | **ERRORS (0)**, `boot screen = scr-bootvideo` |
+
+Three pieces of evidence that the gates are precise rather than merely strict:
+
+1. **Real playback.** The backend log records `mscore start name='شبکه یک'
+   ready=True`, `'العالم' ready=True` and `'تی‌آر‌تی ورلد' ready=True` repeatedly
+   across the run, and the hotel page reached `scr-player` with
+   `src=…/stream/play?src=http%3A%2F%2F127.0.0.1%3A8030%2F…`.
+2. **Real assets.** `/api/img?path=res/adv/a113.png` answered **200 with 2287
+   bytes** and `a122.png` **200 with 1953 bytes** through the N7 gate on the live
+   hotel backend.
+3. **The audit trail itself.** Every `blocked` line written to `backend.log`
+   during the whole final run names a canary file, a `data:` URL, an empty
+   source, or one of my own traversal payloads. Filtering that log for any
+   blocked entry containing a legitimate scheme, the head-end port, `res/adv` or
+   `GetLiveTV` returns **0 matches**. Across two smoke suites, fourteen harnesses
+   and real channel playback, the new gates never once fired on legitimate
+   traffic. Zero tracebacks in the backend log and in all sixteen outputs.
+
+### M10. Not done
+
+* **N4 is listed, not fixed** — see M5 for the reason and for the shape a safe
+  fix would take. It remains the largest known cost in the multicast path.
+* No size cap on `http_get()`'s `r.read()`. A head-end that returned an
+  enormous body would be buffered whole. A cap is plausible (the playlist cache
+  already truncates at 200 000 characters, so real playlists are small) but the
+  right number is a property of the largest playlist the field head-end actually
+  serves, and guessing it low would break an import that works today. Left open
+  deliberately, under the same rule that held N4 back.
+* The `analysis/*.py` lint findings stay as they are (M7).
+* The audit covered the backend, the page, the launcher and the harness. It did
+  not re-derive the register coverage already closed in §A–§L, and it did not
+  re-open any of the rejected hypotheses listed in `HANDOFF_REPORT.md` §5.

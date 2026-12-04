@@ -435,7 +435,14 @@ def http_get(url, timeout=TIMEOUT, binary=False, headers=None):
         data = r.read()
         ctype = r.headers.get("Content-Type", "")
     if binary:
-        return data, ctype, r.status if hasattr(r, "status") else 200
+        # N2 (round 49): hasattr() only covers a MISSING attribute. For a
+        # file:// or data: URL urllib returns an addinfourl whose .status
+        # EXISTS but is None (FileHandler passes no code), so the old test
+        # returned None and every caller that formatted it as %d raised
+        # "%d format: a real number is required, not NoneType". Measured on
+        # Python 3.11: file:// -> status=None code=None; HTTPError -> both 404.
+        st = getattr(r, "status", None) or getattr(r, "code", None) or 200
+        return data, ctype, int(st)
     return data, ctype, 200
 
 
@@ -505,6 +512,47 @@ def api_post_form(endpoint, fields, timeout=TIMEOUT):
     if isinstance(last, Exception):
         raise last
     raise IOError("no response")
+
+
+def safe_headend_path(rel, allow_query=False):
+    """N7 (round 49 audit): /api/raw?path= and /api/img?path= append a
+    caller-supplied string straight onto SETTINGS.address(), so the string is a
+    URL fragment, not a filename, and it is interpreted as one.
+
+    What was measured before the fix (live backend, attacker origin on :47723):
+      path=@127.0.0.1:47723/stolen -> urlsplit() really does read the host as
+        the attacker's, but the request then dies with "Name or service not
+        known": http.client, unlike urlsplit, does NOT strip userinfo, so it
+        tries to resolve "127.0.0.1:8030@127.0.0.1". Arbitrary-host SSRF is
+        therefore NOT achievable this way - the claim was tested, not assumed.
+      path=//host:port/x           -> stays a PATH on the configured head-end (404).
+      path=../../../etc/passwd     -> dot-segments are sent verbatim (urllib does
+        not normalise them), so this walks off /iptv2/manager/ on the head-end.
+      path=x?admin=1               -> query injection into that same request.
+    Control characters and spaces are already refused by the stdlib
+    ("URL can't contain control characters"), so header injection was never open.
+
+    The residual risk is confined to the head-end this box is already talking
+    to, which is why this is hardening rather than an emergency: keep the
+    diagnostic working, stop it escaping its own prefix.
+    """
+    r = (rel or "").strip()
+    if not r:
+        return None, "empty path"
+    if r.startswith("@"):
+        return None, "a leading '@' would make the head-end address userinfo"
+    if r.startswith("//"):
+        return None, "a leading '//' is not a path on this head-end"
+    if not r.startswith("/"):
+        r = "/" + r
+    if "#" in r:
+        return None, "a fragment would truncate the request"
+    if "?" in r and not allow_query:
+        return None, "a query string is not part of an asset path"
+    segs = [s for s in r.split("/") if s]
+    if ".." in segs:
+        return None, "'..' would escape the head-end path this endpoint is for"
+    return r, ""
 
 
 def api_get_raw(path, timeout=TIMEOUT):
@@ -1713,10 +1761,22 @@ def refresh_m3u(d):
     text, err = d.get("text") or "", ""
     try:
         if d.get("url"):
-            data, ctype, st = http_get(d["url"], timeout=25)
-            if st != 200:
-                err = "HTTP %s" % st
-            text = data.decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
+            # N1b (round 49): this is the second caller-supplied URL that
+            # reaches urllib, and http_get() itself has no scheme policy. The
+            # function already separates the two cases on purpose - `url` is the
+            # NETWORK playlist and `path` is the LOCAL file (expanduser'd just
+            # below) - so requiring http(s) here removes no legitimate feature,
+            # it just stops a file:// URL typed into the wrong field (or pushed
+            # at this box by rendered content) from turning into a local read.
+            if not playable_scheme(d["url"], PROXY_SCHEMES):
+                err = ("blocked: the playlist URL must start with http:// or "
+                       "https:// - for a file on this machine use the path field")
+                append_log("M3U blocked non-http(s) playlist url: %.80r" % (d["url"],))
+            else:
+                data, ctype, st = http_get(d["url"], timeout=25)
+                if st != 200:
+                    err = "HTTP %s" % st
+                text = data.decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
         elif d.get("path"):
             with open(os.path.expanduser(d["path"]), "r", encoding="utf-8", errors="replace") as f:
                 text = f.read()
@@ -3962,6 +4022,35 @@ def norm_media_url(u):
     return re.sub(r"^(udp|rtp):/+", lambda m: m.group(1) + "://", u)
 
 
+# N1 (round 49 audit): /proxy?url= and /stream/play?src= hand a caller-supplied
+# URL straight to urllib, and Python's default opener ships FileHandler,
+# DataHandler and FTPHandler alongside the HTTP one. classify() has no file://
+# branch, so it falls through to "http" and the URL is fetched anyway.
+# Proven in-sandbox against a live backend: "file:///tmp/canary.m3u8" came back
+# status 200 with the file's own bytes (the .m3u8 path), and "data:text/plain,x"
+# echoed its payload; a non-.m3u8 file:// URL reached the reader too and only
+# failed later on N2 below. The listener is loopback-only by default
+# (launch.ps1:330 pins IPTV_HOST=127.0.0.1), so this is not LAN-exposed - but
+# the kiosk browser renders head-end-pushed ad content, which makes an
+# unrestricted fetch a confused deputy able to read the local disk (settings,
+# MAC, backend.log) on the box's behalf. Nothing legitimate is lost: the app has
+# ZERO file:// references, iptvUrl() always yields http(s), and local assets go
+# through the separate /assets/img/ route.
+PROXY_SCHEMES = ("http://", "https://")
+PLAYBACK_SCHEMES = ("http://", "https://", "udp://", "rtp://", "rtsp://")
+
+
+def playable_scheme(url, allow=PLAYBACK_SCHEMES):
+    """True when `url` names a network source we may fetch or hand to ffmpeg.
+
+    norm_media_url() runs FIRST: the field head-end once sent the single-slash
+    "udp:/@224.3.0.3:10003", and gating the raw string would reject exactly the
+    channel that normalisation was written to rescue.
+    """
+    u = norm_media_url(url or "").strip().lower()
+    return u.startswith(allow)
+
+
 def classify(url):
     u = norm_media_url(url or "").lower()
     if u.startswith("rtsp://"):
@@ -4700,15 +4789,31 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(payload, st)
             if path == "/api/raw":
                 rp = q.get("path", [""])[0]
+                # N7: a raw head-end diagnostic. Nothing in the product calls it
+                # (its only reference in the whole tree is this route), so it is
+                # kept because a field technician may still want it - but it no
+                # longer accepts a string that reinterprets the address it is
+                # appended to. Query strings stay legal here: fetching
+                # /iptv2/GetLiveTV?mac=... is the point of the endpoint.
+                safe, why = safe_headend_path(rp, allow_query=True)
+                if safe is None:
+                    append_log("RAW blocked path %r: %s" % (rp[:80], why))
+                    return self._json({"error": "blocked path: " + why}, 400)
                 try:
-                    data, ctype, st = api_get_raw(rp, timeout=15)
+                    data, ctype, st = api_get_raw(safe, timeout=15)
                     return self._send(st, data, ctype or "application/octet-stream")
                 except Exception as e:
                     return self._json({"error": str(e)}, 502)
             if path == "/api/img":
                 rel = q.get("path", [""])[0]
+                # N7: the page's imgUrl() only ever passes an asset path like
+                # "res/adv/a113.png", so a query string is never legitimate here.
+                safe, why = safe_headend_path(rel)
+                if safe is None:
+                    append_log("IMG blocked path %r: %s" % (rel[:80], why))
+                    return self._send(404, b"", "text/plain")
                 try:
-                    data, ctype, st = api_get_raw("/iptv2/manager/" + rel, timeout=15)
+                    data, ctype, st = api_get_raw("/iptv2/manager" + safe, timeout=15)
                     return self._send(st, data, ctype or "image/jpeg")
                 except Exception:
                     return self._send(404, b"", "text/plain")
@@ -4941,6 +5046,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, data, MIME[".ts"])
         # /stream/play?src=<url>&proto=<rtsp|hls|http|udp>
         src = q.get("src", [""])[0]
+        if not playable_scheme(src):
+            # N1 here too: this branch feeds ffmpeg as well as urllib, and
+            # ffmpeg reads file:// just as happily. It also turns an empty src
+            # into an honest 400 instead of a confusing 502 from urlopen("").
+            append_log("STREAM blocked non-playable source: %.80r" % (src,))
+            return self._json(
+                {"error": "blocked: only http(s), udp, rtp and rtsp sources may "
+                          "be played"}, 400)
         proto = (q.get("proto", [""])[0] or classify(src)).lower()
         kind = classify(src)
         if kind == "hls":
@@ -5005,8 +5118,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._json({"error": str(e)}, 502)
         ctype = r.headers.get("Content-Type", "application/octet-stream")
-        clen = r.headers.get("Content-Length")
-        code = r.status if hasattr(r, "status") else r.code
+        # N2: same None-status trap as http_get(). The body below is sent
+        # chunked, so Content-Length must NOT be forwarded (RFC 7230 forbids
+        # both) - the old `clen` read was dead code that only implied
+        # otherwise. HTTPError carries .code, addinfourl may carry .status,
+        # and a file:// handler carries neither with a value.
+        code = int(getattr(r, "status", None) or getattr(r, "code", None) or 200)
         extra = {}
         if r.headers.get("Accept-Ranges"):
             extra["Accept-Ranges"] = r.headers.get("Accept-Ranges")
@@ -5031,6 +5148,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _proxy(self, q):
         src = q.get("url", [""])[0]
+        if not playable_scheme(src, PROXY_SCHEMES):
+            # 403, not 502: the fetch was refused, not failed. A caller who is
+            # probing for local files should get one unambiguous answer.
+            append_log("PROXY blocked non-http(s) source: %.80r" % (src,))
+            return self._json({"error": "blocked: /proxy fetches http(s) sources only"}, 403)
         kind = classify(src)
         if kind == "hls":
             return self._proxy_hls(src)
