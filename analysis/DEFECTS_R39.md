@@ -1873,6 +1873,19 @@ as quiet as it was.
 
 pyflakes over the shipped code and the harness went from 15 findings to **0**.
 
+That last count had to be corrected once, and the correction is worth keeping
+because it is a trap in the *measuring*, not in the code. The first "0" was
+produced by `python3 -m pyflakes $(git ls-files '*.py')` — and `git ls-files`
+lists only **tracked** files. `test_n1_proxy_scheme.py` was still untracked at
+that moment, so the gate silently skipped the one file written minutes earlier
+and reported a clean bill of health over a set that excluded it. That file
+carried an unused `import socket`, a leftover from a `free_port()` helper
+replaced by binding port 0. Removed in `f2fbb29`, and the count re-measured with
+`find` over all 12 python files under `windows_app/` and `tools/` — including
+the copy **as published inside the source bundle**, which is the one a reviewer
+will actually lint. A quality gate that enumerates its inputs from the index
+cannot see new work; enumerate from the filesystem.
+
 The 11 remaining findings all sit in `analysis/*.py` and were **deliberately left
 alone**. Those scripts are the verbatim record of how the APK evidence was
 produced (`analysis/java_src`, the ARSC dumps); they are not shipped, not run by
