@@ -37,7 +37,6 @@ Usage: python3 tools/smoke/test_n1_proxy_scheme.py
 import functools
 import http.server
 import os
-import socket
 import socketserver
 import sys
 import tempfile
