@@ -184,7 +184,7 @@ No head-end, no ffmpeg and no Windows are needed for the unit/wire tests.
    page really sends are asserted byte-identical to the pre-fix strings.
 
 10. The round-50 group (the proxy, the udp buffer, the local IP, the multicast
-    warm-up, the protocol label, the zap race and the origin gate). All seven are
+    warm-up, the protocol label, the zap race and the origin gate). All eight are
     self-contained: they start whatever they need and close it. Together they are
     200 assertions, none of which needs a head-end, a multicast source or Windows.
 
