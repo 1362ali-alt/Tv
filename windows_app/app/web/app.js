@@ -2190,7 +2190,27 @@ async function mscoreActivate(item) {
     "هداند شروع پخش را تأیید نکرد؛ همان کانال همین‌طور امتحان می‌شود…"));
   return false;
 }
+/* External review item ب‌-۶ (round 50): a generation token for playItem.
+   playItem awaits three times before it touches the player - the /api/mcast
+   race (up to 700 ms), mscoreActivate() (a POST plus its polls, and the field
+   head-end really does run protocol=mscore) and the forced vlcHandoff() - and
+   only afterwards calls stopVideo(false), builds the Hls instance and assigns
+   video.src. Zapping twice inside one of those windows therefore ran two
+   invocations to completion, and the OLDER one finished last: it destroyed the
+   newer channel's S.hls, re-showed the loading spinner and put its own playUrl
+   on the video element, so the guest pressed one channel and got the previous
+   one. A monotonic counter fixes it without touching the recovery ladder: the
+   newest invocation always owns S._playGen, so it can never abort itself, and
+   every re-entrant call below (handToVlc, the error ladder, mscore replay)
+   increments it too and then returns immediately, exactly as before.
+   Only three guards are needed because a synchronous stretch cannot be
+   interleaved - between them playItem never yields to the event loop. */
+function playStale(gen) {
+  return gen !== S._playGen;
+}
+
 async function playItem(item, opts) {
+  const gen = (S._playGen = (S._playGen || 0) + 1);
   S.playerCtx.item = item;
   S._aoDone = false;
   S._hlsRecov = false;
@@ -2223,6 +2243,9 @@ async function playItem(item, opts) {
       new Promise(res => setTimeout(() => res(null), 700))]);
   } catch (e) { fresh = null; }
   if (fresh) S.mcast = fresh;
+  /* ب‌-۶ guard 1/3: S.mcast is still worth keeping (it is fresh whatever we do),
+     but nothing below may touch the player if a newer zap took over. */
+  if (playStale(gen)) return;
   const protoNow = String((fresh && fresh.protocol) ||
                           (S.config && S.config.server && S.config.server.protocol) ||
                           ((S.settings || {}).protocol) || "").toLowerCase();
@@ -2238,6 +2261,11 @@ async function playItem(item, opts) {
        returns. */
     await mscoreActivate(item);
   }
+  /* ب‌-۶ guard 2/3, and the one that matters most: mscoreActivate() is the
+     longest window on the field's protocol=mscore head-end, and stopVideo(false)
+     below calls S.hls.destroy() - an older invocation resuming here would tear
+     down the channel the guest has since selected. */
+  if (playStale(gen)) return;
   const video = $("#video");
   stopVideo(false);
   $("#player-loading").style.display = "flex";
@@ -2282,6 +2310,9 @@ async function playItem(item, opts) {
        must not swallow a deliberate re-select of the same channel. The backend
        replaces the previous window instead of adding one. */
     const r = await vlcHandoff(src, item.name || "", true);
+    /* ب‌-۶ guard 3/3: a hand-off that completes after a newer zap must not take
+       the picture away from it - and its toast would name the wrong channel. */
+    if (playStale(gen)) return;
     if (r && r.ok) {
       $("#player-loading").style.display = "none"; stopLoadAnim();
       toast(t("external_player_on", "پخش به پخش‌کنندهٔ خارجی سپرده شد") + " (VLC)");
@@ -2367,8 +2398,14 @@ async function playItem(item, opts) {
       /* field 2026-11-30: a COLD multicast group warms ~45-60 s after the
          first join; a 38 s manifest timeout aborted hls.js exactly in the
          middle of that warm-up (overlay: networkError/manifestLoadError).
-         udp sources get the long leash - the backend answers earlier anyway
-         (dead group ~10 s via probe, warm group a few s). */
+         udp sources get the long leash. ب‌-۲ (round 50) moved the backend's
+         dead-group verdict off a 10 s probe and onto the 75 s MC_FIRST_GRACE,
+         because a 3 s probe cannot tell a cold group from a dead one and the
+         early verdict was killing the join this leash exists to protect. The
+         ordering still holds and is the reason that cost the guest nothing:
+         75 s backend verdict < 85 s manifest leash < 88 s start watchdog
+         below, so the overlay still appears with the specific "group dead per
+         probe" diagnosis attached, at the same moment it always did. */
       S.hls = new Hls({ manifestLoadingTimeOut: (proto === "udp" ? 85000 : 38000),
                         manifestLoadingMaxRetry: 1,
                         levelLoadingTimeOut: 15000, fragLoadingTimeOut: 20000,
@@ -2852,7 +2889,16 @@ function stopExternalPlayer(reason) {
 }
 
 function stopVideo(hideScreen) {
-  reportPlaying("");                    // UpdateClient?name= is empty again
+  /* External review item ب‌-۷ (round 50): this used to fire on EVERY call,
+     including the two that do not mean "the guest left the player" - playItem
+     re-arming for the next channel, and playAd swapping in a pre-roll. Both
+     apiPost calls in a zap were fire-and-forget, so name="" and then
+     name="<new channel>" went out with nothing ordering them: arrive in the
+     other order and the platform records an empty "now playing" for a box that
+     is in fact playing, which is what the panel then shows a technician. Only
+     the real exit reports the empty name now, and a zap sends one POST instead
+     of two. Telemetry only - no playback path reads S.curPlaying. */
+  if (hideScreen !== false) reportPlaying("");   // UpdateClient?name= empty again
   /* Leaving the player must disarm the watchdogs: a _playW/_stallW that
      survives past stopVideo fires its overlay (and its one-shot VLC
      hand-over) while the user is somewhere in the menus. */

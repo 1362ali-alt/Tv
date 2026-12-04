@@ -72,6 +72,11 @@ if [ "$MODE" = "source" ]; then
        tools/smoke/test_slim_boot.js \
        tools/smoke/test_m2_reconnect.py tools/smoke/test_m4_epg_id.py \
        tools/smoke/test_n1_proxy_scheme.py \
+       tools/smoke/test_e1_proxy_bypass.py \
+       tools/smoke/test_e2_ffmpeg_proxy_env.py \
+       tools/smoke/test_b4_fifo_unit.py tools/smoke/test_a1_local_ip.py \
+       tools/smoke/test_b2_cold_group.py tools/smoke/test_b5_protocol_label.py \
+       tools/smoke/test_d1_origin_gate.py tools/smoke/test_b6_playgen.js \
        tools/smoke/package.json tools/smoke/package-lock.json \
        "$STAGE/PARDIK-SOURCE/smoke/" 2>/dev/null || true
     cat > "$STAGE/PARDIK-SOURCE/TESTING.txt" <<'TEOF'
@@ -177,6 +182,119 @@ No head-end, no ffmpeg and no Windows are needed for the unit/wire tests.
    answer "%d format: a real number is required, not NoneType", and the
    /api/raw + /api/img path parameters, where the URLs built for the values the
    page really sends are asserted byte-identical to the pre-fix strings.
+
+10. The round-50 group (the proxy, the udp buffer, the local IP, the multicast
+    warm-up, the protocol label, the zap race and the origin gate). All seven are
+    self-contained: they start whatever they need and close it. Together they are
+    200 assertions, none of which needs a head-end, a multicast source or Windows.
+
+       python3 smoke/test_e1_proxy_bypass.py     (9)
+       python3 smoke/test_e2_ffmpeg_proxy_env.py (15)
+       python3 smoke/test_b4_fifo_unit.py        (17)
+       python3 smoke/test_a1_local_ip.py         (21)
+       python3 smoke/test_b2_cold_group.py       (35)
+       python3 smoke/test_b5_protocol_label.py   (56)
+       python3 smoke/test_d1_origin_gate.py      (21)
+       node      smoke/test_b6_playgen.js        (26)
+
+   test_e1 spawns a recording proxy and a live origin, then proves a raw urlopen
+   of the head-end went TO THE PROXY as an absolute URI and got 502, while the
+   same request on the backend's own _NO_PROXY opener reached the origin
+   directly and read b'ok'. Every call site that talks to the head-end is now on
+   that opener. The field machines run a proxy - launch.ps1:258 already had to
+   defeat one for PowerShell, with $req.Proxy=$null, and its comment names
+   Psiphon/Nova - so the worst case this closed is a box that lists channels and
+   shows an EPG and still never gets a picture.
+
+   test_e2 is the second half of the same defect, found while proving the first.
+   ffmpeg reads http_proxy/all_proxy from its ENVIRONMENT and tunnels the input
+   through it. It now exports http_proxy=http://127.0.0.1:1 (a port nothing
+   listens on), asserts that a plain ffmpeg run in that environment really does
+   die with "Connection to tcp://127.0.0.1:1 failed" - otherwise the test proves
+   nothing - and then runs the shipped session against a real MPEG-TS asset over
+   a real HTTP server and requires a playlist AND a multi-megabyte segment whose
+   first byte is the 0x47 sync byte. The fix is direct_env(): a copy of
+   os.environ with all eight proxy names removed, passed as env= to the ffmpeg
+   Popen. It never mutates os.environ, so the backend's own fetches are
+   unaffected, and it keeps PATH/TEMP/SystemRoot, which ffmpeg needs.
+
+   test_b4 checks the unit of -fifo_size. For the udp demuxer ffmpeg documents
+   it "in 188-byte packets", so the value that used to ship (1000000) was not the
+   "1M" the commit message announced but 188 MB - 34.9x the default. The test
+   reads the unit from ffmpeg itself and measures VmSize from /proc for a live
+   child at three sizes: the deltas track fifo_size x 188 within 0.2 MB while RSS
+   moves by tens of kB, i.e. it is reserved address space. The shipped value is
+   now 65536, which saves 167.5 MB of VmSize per udp session - and on this
+   line-up essentially every channel is udp.
+
+   test_a1 covers detect_local_ip(), which used to ask only "which NIC owns the
+   DEFAULT route" by connecting to 10.255.255.255, while detect_network() takes
+   the mac and interface from the highest-ranked WIRED adapter. On a two-NIC box
+   the reported ip and the reported mac described different adapters. The test
+   builds the topology in a private network namespace (unshare -rn, both
+   addresses on one NIC - the sandbox has no permission to add interfaces, which
+   is recorded as a limitation) and shows the old code returning 127.0.1.1 for
+   all four strategies, so GetRoomInfo/UpdateClient reported ip=127.0.1.1 to the
+   head-end. The shipped version asks the head-end first and keeps two loopback
+   guards. It also pins the bonus defect found on the way: local_subnet() now
+   refuses a 127.x or 169.254.x base instead of sweeping 253 addresses of it.
+
+   test_b2 is about the 10-second early kill that used to sit in
+   StreamSession.check(). It fired while _multicast_probe(secs=3.0) was still
+   counting bytes, and the field captures show a group flowing only 45-60 seconds
+   after its FIRST IGMP join - so a channel that was about to work was killed as
+   dead, and schedule_multicast_probe() probes the first three multicast urls, so
+   MULTICAST["groups"] at t+10s often described a different channel. The kill is
+   gone; check() now carries probe_verdict()'s sentence into the overlay text and
+   CONNECTION.note. The suite also asserts the timer ordering across two files,
+   against the shipped backend: MC_FIRST_GRACE=75 < hls.js manifestLoadingTimeOut
+   85000 for udp < the page's _playW watchdog 88000, and it compares urls with
+   mc_url_key() so a single-slash "udp:/@…" key matches its normalised form.
+
+   test_b5 is the protocol LABEL. StreamSession re-derived "protocol" from a
+   caller-supplied proto= parameter in three argv sites. The measurement section
+   runs four real argv variants against a real TS over http through ffmpeg: the
+   udp label adds -buffer_size/-fifo_size/-overrun_nonfatal/-timeout and ffmpeg
+   answers "Option buffer_size not found" with exit 8 - a total failure to open
+   the input, not a degraded stream. The page cannot send a label that disagrees
+   with its src, but a hand-crafted GET /stream/play?src=http…&proto=udp on the
+   loopback listener can, which is the same confused-deputy class as round 49's
+   N1. StreamSession.__init__ now re-derives protocol from the URL for the http
+   branch too, and the suite pins the reverse direction as well: a real udp://,
+   a single-slash udp:/@, rtp:// and rtsp:// keep their own options under any
+   label and never acquire -reconnect* (which the 4.2.2 build in the field does
+   not even have).
+
+   test_d1 is the origin gate. do_OPTIONS answered every preflight with
+   Access-Control-Allow-Origin: * and Allow-Headers: *, and do_POST ran
+   json.loads(body) whatever the Content-Type - so a guest web page on the same
+   machine, or anything in the LAN if the box is ever bound there, could POST a
+   "simple" text/plain body to /api/settings and move the box to a rogue
+   head-end. Reads were already safe (_send sets no ACAO), so only the write half
+   was open: the half that takes the picture away. The rule now is: no Origin
+   accepted, Origin: null refused (any site can mint that from a sandboxed
+   iframe), loopback hosts accepted, an Origin whose host equals the Host header
+   accepted (so a proxied or previewed deployment keeps working), everything else
+   403 plus an append_log("blocked …"). do_OPTIONS is 204 with only Allow. The
+   test drives the real Handler over a real socket and proves both directions:
+   hostile Origins are refused and change nothing, while same-origin and
+   Origin-less traffic still gets the page, a byte-identical /proxy (1497/1497),
+   a rewritten playlist and a 204 preflight. DNS rebinding is explicitly NOT
+   closed by an Origin rule; it needs a Host allowlist, and a wrong Host verdict
+   would 403 the channel list, so it is recorded as an open item rather than
+   guessed.
+
+   test_b6_playgen.js lifts app.js and asserts the zap race structurally:
+   playItem takes a generation token, each of its three awaits is followed by a
+   guard, and every player mutation sits after the last guard. Before the fix two
+   zaps inside one window ran both invocations to completion and the OLDER one
+   finished last, destroying the newer channel's S.hls. The key assertion is that
+   the newest invocation is never stale to itself. It also pins ب‌-۷: a re-arm
+   (stopVideo(false)) still destroys hls.js and resets the <video> but no longer
+   POSTs name="" to the hotel PMS and no longer closes the external player, while
+   the real exit still does both. Every needle is line-anchored and the suite
+   fails loudly if a needle is not found at all - it once passed by matching its
+   own comment.
 
 DEFECTS_R39.md is the register: every item cites the decompiled class and line
 it came from and the file:line it was fixed in, including the ones that were

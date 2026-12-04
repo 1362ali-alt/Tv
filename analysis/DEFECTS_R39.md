@@ -2001,3 +2001,578 @@ Three pieces of evidence that the gates are precise rather than merely strict:
 * The audit covered the backend, the page, the launcher and the harness. It did
   not re-derive the register coverage already closed in §A–§L, and it did not
   re-open any of the rejected hypotheses listed in `HANDOFF_REPORT.md` §5.
+
+---
+
+## N. Round 50 — an external review, triaged: two proxy defects, one origin gate, and the numbers that rejected the rest
+
+Round 50 began from a review written outside this codebase, in Persian, with
+items lettered الف (a-series), ب (b-series), ج (c-series) and د (d-series). The
+review is not the register's own id scheme, so **its ids are kept verbatim** —
+ج‑۱, ب‑۴, د‑۱ — because that is how the reviewer and the field will refer to
+them, and because inventing a second name for the same hole is how a hole gets
+fixed twice, badly. Each item below carries the Latin handle its test file uses.
+
+The duty this round was the same split as round 49: **list everything, apply only
+what cannot harm execution, and prove each verdict by measurement.** The table in
+N1 carries **sixteen** items: fifteen from the review, plus one — **ج‑۱b** — that
+was *not in the review at all* and was found while proving ج‑۱. It is the most
+damaging defect discovered since round 46.
+
+Of the sixteen: **nine were real and were fixed** (ج‑۱, ج‑۱b, ب‑۲, ب‑۴, ب‑۵,
+ب‑۶, ب‑۷, آ‑۱, د‑۱); **two were rejected with measurements attached** (ب‑۱,
+الف‑۲); **one was confirmed and deliberately left alone** (ب‑۳); **three turned
+out to be already handled by earlier rounds** (الف‑۳, الف‑۴, د‑۲), which is
+recorded so the ground is not re-walked; and **one is report-only** (ج‑۲), because
+it asks for a change to `fw_live_rules()`, a function that writes firewall rules
+on a customer machine and cannot be tested from this sandbox.
+
+### N1. Triage, in one table
+
+| report id | the claim | verdict | settled by |
+| --- | --- | --- | --- |
+| ج‑۱ | three fetches ignore `_NO_PROXY`, so a machine behind a proxy sends head-end calls into it | **real, applied** | a recording proxy + a live origin: raw → proxy saw an absolute URI and the caller got 502; direct → origin saw `/real` and the caller got `b'ok'` |
+| **ج‑۱b** | *(not in the review)* ffmpeg inherits `http_proxy` from the environment and tunnels the media input through it | **real, applied** | `http_proxy=http://127.0.0.1:1` before starting the backend → `/stream/play` 500 `ffmpeg exit 145 … Connection to tcp://127.0.0.1:1 refused`, twice for one session key |
+| ج‑۲ | the firewall rules for live playback are incomplete | **report-only** | `fw_live_rules()` is a standing red line; nothing was touched |
+| ب‑۱ | the retry ladder wastes ~80 s on a dead multicast channel | **rejected** | `socket_timeout_us()` returns `(MC_FIRST_GRACE if patient else 20)*1e6`; P3/R46 measured three 20 s waits = **80.24 s** and `test_p2_hd_dropout.py` asserts it |
+| ب‑۲ | a 10 s "dead group" verdict can kill a channel that is merely cold | **real, applied** | the deleted kill fired at `t>10 s` while `_multicast_probe(secs=3.0)` was still counting, and field captures show a group flowing **45–60 s after its first IGMP join** |
+| ب‑۳ | nothing caps the number of concurrent ffmpeg sessions | **confirmed, not applied** | `_reaper()` drops only `now - s.last_use > 120`; `grep MAX_SESSION\|max_sessions\|len(self.sessions)` → nothing. The cap would drop IGMP membership, and P2 measured that a dropped membership makes the group cold again |
+| ب‑۴ | `-fifo_size 1000000` is packets, not bytes | **real, applied** | `ffmpeg -h full` says `(in 188-byte packets) (default 28672)`; `/proc/<pid>/status` deltas track `fifo_size × 188` within 0.2 MB |
+| ب‑۵ | a caller-supplied `proto=` label chooses ffmpeg protocol options | **real, applied** | four real argv variants against a real TS over http: the udp label adds `-buffer_size` and ffmpeg answers `Option buffer_size not found.` with **exit 8** — the input never opens |
+| ب‑۶ | two zaps inside one window let the older invocation finish last | **real, applied** | `playItem` had three awaits and no generation token; both invocations ran to completion and the older one destroyed the newer channel's `S.hls` |
+| ب‑۷ | re-arming the player tells the PMS the room stopped watching | **real, applied** | `stopVideo(hideScreen)` called `reportPlaying("")` unconditionally, including on the `hideScreen === false` re-arm path |
+| آ‑۱ | `detect_local_ip()` asks which NIC owns the *default route*, while the mac comes from the highest-ranked *wired* adapter | **real, applied** (+ a bonus defect) | in a private netns the shipped module returned **`127.0.1.1`** for all four strategies, so `GetRoomInfo`/`UpdateClient` reported `ip=127.0.1.1` and `local_subnet()` swept `127.0.1.1-254` |
+| الف‑۲ | `device_mac` is never refreshed, so a stored value wins forever | **rejected** | `Settings.__init__` refreshes it from `detect_mac()` on every start unless it is `02:00:00:00:00:00`; the stored value is only the fallback |
+| الف‑۳ | the multicast interface should be pinned to the reported local IP | **already mitigated** | `udp_bind_url()` pins to the probe-proven `MULTICAST["iface"]`; pinning to `NETWORK["ip"]` broke a two-NIC field box on 2026-11-30 |
+| الف‑۴ | the multicast probe fans out one thread per call | **already listed** | this is §M5's N4, same item, same reason for holding it back |
+| د‑۱ | `do_OPTIONS` grants wildcard CORS and `do_POST` parses any body | **real, applied** | a guest page could POST a `text/plain` body — no preflight needed — to `/api/settings` and move the box to a rogue head-end |
+| د‑۲ | `/proxy?url=file://…` discloses local files | **already fixed** | this is round 49's N1 (`PROXY_SCHEMES`/`PLAYBACK_SCHEMES`/`playable_scheme()`) |
+
+### N2. ج‑۱ — three fetches bypassed `_NO_PROXY` (applied)
+
+The policy is written in the module itself, next to the opener:
+
+> OkHttp in the APK never consults the Windows system proxy; urllib does, and a
+> machine behind a PAC/proxy would otherwise send every head-end call (even to
+> 10.x LAN addresses) into the proxy and time out. Pin the opener to direct.
+
+Nine call sites honoured it. Three did not: `_proxy_http()` — the route that
+carries HLS segments and VOD — and the two fetches inside
+`probe_timeshift_background()`. A raw `urlopen()` builds a **fresh opener per
+call**, and that opener *does* read `getproxies()`. So the defect was not
+stylistic: the two halves of the same picture took different network paths.
+
+Measured before the fix, with a recording proxy that logs the request-target
+verbatim and a live origin behind it:
+
+| caller | what the proxy saw | what the origin saw | result |
+| --- | --- | --- | --- |
+| raw `urlopen()` | `('PROXIED', 'http://127.0.0.1:<port>/real')` | nothing | **502** |
+| `_NO_PROXY.open()` | nothing | `('DIRECT', '/real')` | `b'ok'` |
+
+The absolute URI in the proxy's log is the signature: a proxy request carries the
+full URL, an origin request carries a path. That distinction is what makes the
+measurement unforgeable.
+
+The worst case this closes is nastier than "the proxy is slow". Every head-end
+API call already ran on `_NO_PROXY`, so a box behind a proxy would **list its
+channels, show its EPG and answer every menu** while every segment fetch went
+into the proxy and died. The user sees a working app with no picture — the exact
+shape of complaint that costs a field visit.
+
+Field corroboration, found in the launcher rather than in this file:
+`install/launch.ps1:258-263` already had to defeat a proxy for PowerShell, with
+`$req.Proxy = $null`, and its comment names the clients — *"Invoke-WebRequest
+honours the Windows proxy (**Psiphon/Nova live on the field machines**) …
+(external review of b53d3bb)"*. The boxes really do run a proxy or a VPN. This
+was the same lesson, learned once for the launcher and never carried into the
+backend's media path.
+
+After the fix: 0 raw `urlopen()` sites, 9 `_NO_PROXY.open()` sites
+(`iptv_backend.py:525, 588, 2804, 2898, 3161, 3172, 3435, 5404`, plus the one
+inside `http_get`). Verified by `tools/smoke/test_e1_proxy_bypass.py` — **9/0**.
+
+### N3. ج‑۱b — ffmpeg inherited the proxy environment (**applied; not in the review**)
+
+Proving ج‑۱ raised an obvious follow-up: urllib is not the only thing in this
+process that opens a network socket. `StreamSession.start()` spawns ffmpeg, and
+**ffmpeg reads `http_proxy`/`all_proxy` from its environment** — it documents the
+option itself:
+
+    -http_proxy  <string>  set HTTP proxy to tunnel through
+
+The child inherited `os.environ` unchanged. So a machine that *exports* those
+variables loses every remuxed channel by a mechanism that no amount of
+`_NO_PROXY` hygiene can reach, because it is not Python's opener doing the
+fetching.
+
+Measured with `http_proxy=http://127.0.0.1:1` exported before starting a backend
+on :8811 (a dead proxy standing in for a VPN client that exports the variable):
+
+    GET /stream/play?src=http://127.0.0.1:8030/iptv2/vod/test.ts  ->  500
+    {"error": "ffmpeg exit 145 [tcp @ 0x…] Connection to tcp://127.0.0.1:1
+     failed: Connection refused | Error opening input file
+     http://127.0.0.1:8030/iptv2/vod/test.ts."}
+
+and `_userdata/backend.log` recorded `stream 589006974807fd2e: dead (exit 145)`
+**twice for one session key** (20:35:05 and 20:35:35) — the retry ladder paid for
+the same environmental fact a second time, which is how a configuration problem
+becomes a minute of black screen rather than a fast error. The identical request
+against a backend started *without* those variables returned 200 and a valid
+playlist.
+
+Blast radius: the remuxed set is essentially the whole live line-up — **184 of
+the field's 186 channels are pure multicast**, and multicast playback is always a
+remux. This is total loss of picture, not a degraded channel.
+
+Fix, next to `_NO_PROXY` so the two halves of the policy sit together:
+`PROXY_ENV_KEYS` (`iptv_backend.py:510`, eight names — both cases of
+`http_proxy`/`https_proxy`/`all_proxy` plus `no_proxy`) and `direct_env()`
+(`:514`), which returns a **copy** of `os.environ` with every proxy variable
+popped, and is passed as `env=direct_env()` on the ffmpeg Popen (`:3779`). Two
+properties matter and are both asserted: it never mutates `os.environ` (so the
+backend's own fetches, and any child that legitimately needs a proxy, are
+unaffected), and it keeps `PATH`, `TEMP` and `SystemRoot`, which ffmpeg needs to
+run at all on Windows.
+
+After the fix, **in the same hostile environment** (`getproxies()` still returns
+`{'http': 'http://127.0.0.1:1'}`): `/stream/play` → 200 playlist → first segment
+`/stream/seg/589006974807fd2e/seg00000.ts` → **200 / 535,424 bytes beginning
+with the MPEG-TS sync byte `0x47`**; `/proxy` → 200 / 794,488 B; `/api/img` →
+200 / 2,287 B. A negative control in the same run — a raw `urlopen()` of the
+origin — still fails with `URLError [Errno 111] Connection refused`, proving the
+environment really is hostile and the picture did not come back for some other
+reason.
+
+**Scope honesty, recorded in the code as well as here.** Windows keeps the system
+proxy in the registry and `getenv()` does not see it, so this is *not proven* to
+bite the field today. What is proven is narrower and still serious: any machine
+that exports those variables — a VPN client, a corporate launcher, a service
+wrapper, a user following a proxy setup guide — loses every remuxed channel with
+an error message that names a port nothing is listening on. The fix costs one
+dictionary copy per spawn.
+
+Verified by `tools/smoke/test_e2_ffmpeg_proxy_env.py` — **15/0**, in three
+sections: `direct_env()` unit behaviour; a `Captured`-stub assertion that the real
+`StreamSession.start()` Popen carries a proxy-free env while its parent has one;
+and an **end-to-end real-ffmpeg remux** of `tools/mock_media/safe.ts` under the
+hostile environment, which first requires a plain ffmpeg run to fail with
+`127.0.0.1:1` in its stderr (exit 145) and only then allows the shipped session to
+succeed — the measured segment there is **2,589,512 bytes starting `0x47`**.
+
+### N4. ب‑۴ — `-fifo_size` is packets, not bytes (applied)
+
+The udp branch has carried `-fifo_size 1000000` since commit `649a7cf`, whose own
+message announced *"-buffer_size 2M, -fifo_size 1M"*. `git log -S fifo_size`
+returns that commit and nothing else: the value was never re-derived. ffmpeg's
+help for the udp demuxer says:
+
+    -fifo_size  <int>  .D...  set the UDP circular buffer size
+                              (in 188-byte packets) (default 28672)
+
+So `1000000` asked for **188 MB** — 179.3 MiB, **34.9× the default** — not 1 MB.
+This is a unit misunderstanding, not a tuned value, and the two options it was
+added with differ in unit: `-buffer_size` *is* bytes.
+
+Measured on 9.0.2 by sampling `/proc/<pid>/status` 1.5 s after spawning ffmpeg on
+a silent group (`udp://239.9.9.9:19999`, so nothing can confound the numbers with
+actual media):
+
+| `-fifo_size` | VmSize | RSS | Δ VmSize vs default | predicted Δ (packets × 188) |
+| --- | --- | --- | --- | --- |
+| 28 672 (default) | 200 860 kB | 25 056 kB | — | — |
+| 65 536 (shipped now) | 207 628 kB | 25 044 kB | **+6.6 MB** | +6.9 MB |
+| 1 000 000 (shipped before) | 379 188 kB | 25 096 kB | **+174.1 MB** | +174.0 MB |
+
+The deltas track `fifo_size × 188` within 0.2 MB, and RSS moved by ≤52 kB across a
+174 MB swing — so this is **reserved address space**, not committed pages. That is
+why nobody noticed it in a memory graph, and why it still matters: **167.5 MB of
+VmSize saved per udp session**, on a box whose whole line-up is udp and which may
+hold several sessions at once (see ب‑۳). On 32-bit Python the reservation would
+not have been survivable at all; on 64-bit it is a silent tax.
+
+The shipped value is now `65536` (`iptv_backend.py:3732`) with the measurement in
+the comment above it (`:3702-3729`), so the next reader sees the unit rather than
+inheriting the ambiguity.
+
+**Open caveat, not resolved:** whether the field's ffmpeg **4.2.2** documents the
+same unit cannot be checked here — `vendor/ffmpeg.exe` is a Windows binary and
+will not run in this sandbox. The choice is safe either way: 65 536 packets is
+12.3 MB, comfortably above the 28 672-packet default that ffmpeg itself ships,
+and if 4.2.2 read it as bytes the request would merely be ignored or harmless.
+Verified by `tools/smoke/test_b4_fifo_unit.py` — **17/0**, which reads the unit
+string out of `ffmpeg -h full` rather than hard-coding it.
+
+### N5. آ‑۱ — `detect_local_ip()` asked the wrong question (applied, + a bonus defect)
+
+Round 49 (§M8) had already cleared the *mechanism*: `connect()` on a DGRAM socket
+transmits nothing, it only asks the routing table which source address it would
+use. What §M8 did not settle is the **choice of destination**, and that is the
+reviewer's actual point. The code asked about `10.255.255.255` — i.e. *"which NIC
+owns the default route"* — while `detect_network()` takes the mac and interface
+from the **highest-ranked wired adapter**. On a two-NIC machine the reported `ip`
+and the reported `mac`/`iface` can describe different adapters. The 2026-11-30
+field box was exactly that shape.
+
+Reproduced in a private network namespace, because this sandbox has no permission
+to add interfaces (`ip link add … dummy` → `Operation not permitted`; inside
+`unshare -rn` → `Unknown device type`, `tuntap … tap` → `Permission denied`). The
+recipe that works — and its limitation, both addresses on one NIC:
+
+    unshare -rn bash -c 'ip link set lo up; ip addr add 10.99.1.5/24 dev lo;
+                         ip route add 10.21.0.0/24 dev lo src 10.99.1.5'
+
+Measured inside it, with the head-end at `10.21.0.10`:
+
+| strategy | result |
+| --- | --- |
+| `connect(("10.255.255.255", 1))` — the old question | **`OSError`** (no default route) |
+| `connect(("10.21.0.10", 8030))` — the head-end | **`10.99.1.5`** |
+| hostname lookup / `127.0.0.1` fallback | `127.0.1.1` |
+| **the shipped module, before the fix** | **`127.0.1.1` for all four** |
+
+So a box with no default route — a hotel VLAN, a head-end-only network, a
+mis-cabled machine — reported `ip=127.0.1.1` to `GetRoomInfo` and `UpdateClient`,
+i.e. told the head-end it lives on the loopback. Two further consequences fell
+out of the same value, and both were measured:
+
+* `local_subnet()` swept `127.0.1.1`–`127.0.1.254` — 253 useless probes against
+  the machine itself, which is also the address range a firewall rule would
+  happily ignore.
+* `mcast_ifaces()` lost its first candidate, so the multicast interface list
+  started from the wrong place on the one box shape where it matters most.
+
+The shipped `detect_local_ip()` (`iptv_backend.py:258`) now asks the **head-end
+first**, then the old default-route question, then the hostname, then
+`127.0.0.1`. The change is strictly additive: every strategy that worked before
+still runs, in the same order, after a new one that can only answer when a route
+to the head-end exists. Both loopback guards are kept, because a hostname that
+resolves to `127.0.1.1` (Debian's default) would otherwise poison the same idiom
+that the head-end answer just fixed.
+
+**Bonus defect, found by the test rather than the review.** `local_subnet()`
+(`:1121`) accepted any base address, so a loopback or link-local value produced a
+253-address sweep of nothing. It now rejects a `127.` or `169.254.` base.
+Measured: `10.21.3.94` → 253, `10.99.1.5` → 253, `169.254.0.21` → **0**,
+`127.0.1.1` → **0**. Verified by `tools/smoke/test_a1_local_ip.py` — **21/0**.
+
+### N6. ب‑۲ — a 10-second verdict about a group that needs 60 (applied)
+
+`StreamSession.check()` used to kill a multicast session about ten seconds in when
+the probe showed 0 bytes for that channel while a *neighbour* group flowed, on the
+reasoning that the head-end simply was not transmitting it. Three facts in this
+repo already contradict that reasoning:
+
+* `_multicast_probe(url, secs=3.0)` counts bytes for **3 s** per group, so at
+  `t = 10 s` the verdict is built from a sample that ended 7 s ago.
+* `MC_FIRST_GRACE = 75` exists precisely because field captures show a group
+  starting to flow **45–60 s after its first IGMP join**, and
+  `test_p3_start_latency.py` measured **80.24 s** of repeated 20 s deaths before
+  that. A 10 s kill fires inside the window the grace was written to protect.
+* `schedule_multicast_probe()` probes the **first three** multicast urls, so
+  `MULTICAST["groups"]` at `t = 10 s` often described a *different channel* than
+  the one being judged. The comparison was not even about the right group.
+
+The kill is gone. In its place: `MC_URL_RE` (`:2973`) and `mc_url_key()`
+(`:2976`) → `(group.lower(), int(port))` or `None`, so a url is compared
+*normalised* — the field head-end's single-slash `udp:/@224.3.0.3:10003` keys the
+same as its `://` form, and a url that will not parse keys to `None`, which is
+the safe answer rather than a guess. `probe_verdict()` (`:4013`) turns the probe
+state into a sentence that now rides along in the grace overlay and in
+`CONNECTION.note`, so the user waiting 60 s is told *why* they are waiting instead
+of watching a spinner.
+
+The suite also asserts a **cross-file timer invariant against the shipped
+backend**, because these numbers live in two languages and drift silently:
+
+    MC_FIRST_GRACE 75 s  <  hls.js manifestLoadingTimeOut 85 000 ms (udp)
+                         <  the page's _playW watchdog 88 000 ms (udp) / 25 000
+    _stallW 15 s
+
+The overlay, hls.js's own timeout and the page's watchdog now fire in that order:
+the explanation appears first, then the player gives up, then the watchdog
+reports. A comment that used to describe `manifestLoadingTimeOut` as unrelated to
+the grace was replaced with this measured ordering.
+
+Regression note worth keeping: `test_p3_start_latency.py`'s assertion that *"a
+dead multicast channel names its failure inside 45 s"* still passes, because in
+that scenario `MULTICAST["ever"]` is `False`, so `socket_timeout_us()`'s `patient`
+term is false and the **short 20 s socket timeout** names the failure — not the
+grace. The two mechanisms were not conflated by removing the kill.
+Verified by `tools/smoke/test_b2_cold_group.py` — **35/0**.
+
+### N7. ب‑۵ — a protocol label must never choose ffmpeg options (applied)
+
+`/stream/play` builds the label from the query string:
+
+    proto = (q.get("proto", [""])[0] or classify(src)).lower()
+
+so the label is **caller-controlled** while the source is the fact.
+`StreamSession.__init__` already corrected one direction — a `udp://`, `rtp://` or
+`rtsp://` source overrides whatever label arrived — but not the other: an
+`http(s)` source labelled `udp` kept the label, and `start()` gates **three argv
+sites** on `self.protocol`.
+
+Measured rather than argued, with a real demuxable TS served over http and
+`vendor/ffmpeg9`, `-t 0.4 -c copy -f mpegts /dev/null`:
+
+| argv | result |
+| --- | --- |
+| the plain remux | **exit 0** |
+| `+ -buffer_size 8388608 -fifo_size 65536 -overrun_nonfatal 1 -timeout 20000000` | **exit 8 — `Option buffer_size not found.`** |
+| `+ -rtsp_transport tcp` | **exit 8 — `Option rtsp_transport not found.`** |
+| `+ the http reconnect options` | **exit 0** |
+
+A protocol label that disagrees with the URL is therefore not a *degraded*
+stream — it is a **total failure to open the input**, and ffmpeg rejects the
+whole command line rather than ignoring the foreign option. (Note the harness
+traps this measurement needs: `SimpleHTTPRequestHandler` serves the process cwd
+unless `directory=` is passed, which yields 404 → exit 8 for the wrong reason; and
+a synthetic `b"\x47" + os.urandom(187)*N` fixture is *not* demuxable → exit 183.
+Both were hit and both are recorded so the numbers are not re-derived.)
+
+The page cannot trigger this — it derives `proto` from the same src — but a
+hand-crafted `GET /stream/play?src=http…&proto=udp` on the loopback listener can,
+which is round 49's confused-deputy class wearing different clothes. Fix:
+`elif re.match(r"https?://", source or "", re.I): protocol = classify(source)` in
+`StreamSession.__init__` (`:3534`), symmetric with the multicast branch.
+
+The suite pins the **reverse direction too**, because a fix that makes labels
+ignored everywhere would silently break the multicast line-up: a real `udp://`, a
+single-slash `udp:/@`, `rtp://` and `rtsp://` all keep their own options under any
+label and never acquire `-reconnect*` — which the field's 4.2.2 build does not
+even have (`-reconnect_max_retries` is absent from it, and `-reconnect_at_eof`
+must never be adopted because it breaks H7/H8 EOF handling).
+Verified by `tools/smoke/test_b5_protocol_label.py` — **56/0**.
+
+### N8. ب‑۶ and ب‑۷ — the zap race, and the PMS report it triggered (applied)
+
+`playItem` is `async` and awaits three things: the `/api/mcast` race (≤700 ms),
+`mscoreActivate(item)`, and a forced `vlcHandoff(src, name, true)`. It had no
+generation token, so two zaps inside one window ran **both invocations to
+completion**, and the older one — whose awaits resolved later — finished last and
+destroyed the *newer* channel's `S.hls`. On a slow head-end the user zaps twice,
+the second channel starts, and then the first channel's leftovers tear it down:
+picture on channel B, player state belonging to channel A.
+
+Fix in `windows_app/app/web/app.js`: `playStale(gen)` (`:2208`) reads a token
+taken as `playItem`'s first statement, `const gen = (S._playGen = (S._playGen ||
+0) + 1);` (`:2213`), and each of the three awaits is followed by
+`if (playStale(gen)) return;` (`:2248`, `:2268`, `:2315`). **Every player
+mutation sits after the last guard** — `stopVideo(false)`, `new Hls({…})`
+(`:2409`), `attachMedia`, `video.src` — so a superseded invocation can no longer
+reach the player at all.
+
+ب‑۷ is the same function's other exit. `stopVideo(hideScreen)` called
+`reportPlaying("")` unconditionally, and `reportPlaying` POSTs the now-playing
+name to the hotel PMS via `UpdateClient`. A **re-arm** — `stopVideo(false)`, used
+when switching source on the *same* channel — therefore told the PMS the room had
+stopped watching, then immediately started playing again. Fix:
+`if (hideScreen !== false) reportPlaying("");` (`:2901`). The re-arm still
+destroys hls.js and resets the `<video>`, and still does *not* close the external
+player (that is P1's invariant); the real exit still posts `""` and closes it.
+
+Verified by `tools/smoke/test_b6_playgen.js` — **26/0**, which lifts `app.js` and
+asserts the structure. Two traps in that suite are recorded because they will be
+re-walked: a structural test must not match its own prose — `body.indexOf(
+"stopVideo(false)")` matched this round's *comment*, so every needle is now
+line-anchored (`new RegExp("^\\s*" + escaped, "m")`) with a sanity assertion that
+each needle was actually found; and the needle must be the real statement text —
+`new Hls(` never starts a line, because the statement is `S.hls = new Hls({…`.
+The suite's key assertion is the one that keeps the fix honest: **the newest
+invocation is never stale to itself.**
+
+### N9. د‑۱ — the origin gate: a preflight *grant* on a loopback listener (applied)
+
+`do_OPTIONS` answered **every** preflight with `Access-Control-Allow-Origin: *`
+and `Access-Control-Allow-Headers: *`. Read that as the browser does and it is not
+a response, it is a **permission**: any page, from any origin, may send a
+cross-origin `application/json` POST to this listener. And `do_POST` ran
+`json.loads(body)` whatever the `Content-Type`, so a "simple" `text/plain` POST —
+which needs **no preflight at all** — already reached every state-changing route,
+including `/api/settings`. A guest web page open in the box's own browser could
+move it to a rogue head-end, and there is no other authentication on this API.
+
+One thing was *not* broken, and overstating it would mislead the next auditor:
+`_send()` sets no `Access-Control-Allow-Origin`, so cross-origin **reads** were
+already blocked by the browser. Only the write half was open — the half that takes
+the picture away.
+
+What makes a narrow rule provable here is the deployment, and it is documented in
+the launcher: `launch.ps1:18` `$url = "http://127.0.0.1:$port/"`, `:330`
+`$env:IPTV_HOST = "127.0.0.1"`, `:443` Edge `--app=$url`, `:446` `Start-Process
+$url`. The page is served by this same listener and opened at the loopback origin.
+The server binds `IPTV_HOST`, default `127.0.0.1`.
+
+The rule, in `_origin_refusal()` (`:4824`, with `_host_name()` `:4817` and
+`_refuse_origin()` `:4880`):
+
+1. no `Origin` header → accept (curl, the launcher, ffmpeg, health checks, and
+   every non-browser client keep working);
+2. `Origin: null` → **refuse** — any site can mint that from a sandboxed iframe;
+3. host in `{127.0.0.1, localhost, ::1}` → accept;
+4. `Origin` host equals the `Host` header host → accept, so a proxied or previewed
+   deployment keeps working;
+5. anything else → **403 + `append_log("blocked …")`**, which is the audit trail.
+
+Gates sit atop `do_GET` (`:4886`), `do_POST` (`:5107`) and `do_OPTIONS` (`:5460`);
+`do_OPTIONS` now answers **204 with only `Allow: GET,POST,OPTIONS`** and no
+`Access-Control-Allow-*` of any kind.
+
+Verified by `tools/smoke/test_d1_origin_gate.py` — **21/0** — driving the real
+`Handler` over a real socket, with a real media origin standing up for the
+byte-equality checks. It proves both directions, because a gate that quietly
+breaks playback is worse than no gate: hostile Origins are refused *and change
+nothing* (`server_ip` is still `127.0.0.1` afterwards) and the refusal body names
+the Origin that was refused; while same-origin and Origin-less traffic still gets
+the page (200 / 200,142 B), a byte-identical `/proxy` (1497/1497), a correctly
+rewritten playlist and a 204 preflight. It also re-proves round 49's N1 gate
+(`file://` → 403) still holds behind the new one, and asserts that **no**
+`Access-Control-Allow-*` header appears on any sampled response.
+
+**Explicitly not closed: DNS rebinding.** An Origin rule cannot stop it — the
+attacker's page rebinds their own hostname to `127.0.0.1`, after which the Origin
+and Host agree and every rule above is satisfied. Closing it needs a **Host
+allowlist**, and that is a judgement call this round declined to make blind: a
+wrong Host verdict 403s the channel list, i.e. the whole app is down, and the set
+of Hosts the field really uses (loopback, LAN IP, a preview proxy, a hostname in
+`launch.ps1`?) is not measurable from here. Recorded as an open item with its safe
+shape rather than guessed.
+
+### N10. Rejected, already handled, and report-only — with the measurement attached
+
+* **الف‑۲ — "`device_mac` is never refreshed."** Rejected. `Settings.__init__`
+  (`:191-209`) refreshes `device_mac` from `detect_mac()` on **every start**
+  unless the detected value is the all-zeros placeholder `02:00:00:00:00:00`; the
+  stored value is only the fallback for that case. Confirmed by `grep -rn
+  device_mac` across the backend and against the APK evidence already recorded at
+  `analysis/REVERSE_ENGINEERING_REPORT.md:399` and `:239`. No change.
+* **ب‑۱ — "the retry ladder wastes ~80 s."** Rejected, and the 80 s is a
+  *measurement*, not a bug. `socket_timeout_us()` returns
+  `(MC_FIRST_GRACE if patient else 20) * 1e6` with
+  `patient = is_mc and first_media is None and MULTICAST["ever"]`. P3/R46 measured
+  three 20 s waits totalling **80.24 s** on a group that then flowed, and
+  `test_p2_hd_dropout.py` asserts that behaviour. Shortening it re-opens P3 — the
+  defect where a channel that was about to work was declared dead. This is the
+  same trade-off as ب‑۲ seen from the other end.
+* **د‑۲ — "`/proxy?url=file://` discloses local files."** Already fixed; it is
+  round 49's N1 (`PROXY_SCHEMES`, `PLAYBACK_SCHEMES`, `playable_scheme()`), and
+  `test_n1_proxy_scheme.py` (39/0) still asserts it — including, deliberately,
+  that fixing it did not *activate* the adjacent N2 crash, which was the trap
+  round 49 recorded.
+* **الف‑۳ — "pin multicast to the reported local IP."** Already mitigated, and
+  the stronger form was tried and lost: `udp_bind_url()` pins to the probe-proven
+  `MULTICAST["iface"]`, because pinning to `NETWORK["ip"]` broke a two-NIC field
+  box on 2026-11-30.
+* **الف‑۴ — "the multicast probe fans out one thread per call."** Same item as
+  §M5's N4, same verdict: listed, not applied, because there is no field capture
+  to size an in-flight guard, and guessing one would suppress a probe the
+  grace-message work in N6 now depends on.
+* **ج‑۲ — "the live-firewall rules are incomplete."** Report-only.
+  `fw_live_rules()` is a standing red line: it writes firewall rules on a
+  customer machine, and this sandbox cannot test any of it. Recorded here so the
+  claim is not lost, with the risk stated rather than acted on.
+
+### N11. ب‑۳ — no cap on concurrent sessions (confirmed, **deliberately not applied**)
+
+The reviewer is right about the mechanism. `StreamEngine._reaper()` (`:4087`)
+sleeps 20 s and drops only sessions where `now - s.last_use > 120`; `ensure()` has
+no count check; and `grep MAX_SESSION|max_sessions|len(self.sessions)` across the
+backend returns nothing. So rapid zapping across N distinct sources leaves **N
+live ffmpeg children** for up to two minutes each.
+
+It was left alone for a measured reason, not an absent one. Stopping the previous
+session drops its **IGMP membership**, and P2 established that a dropped
+membership makes the group cold again — **45–60 s to re-warm**. The "waste" is
+what makes zap-back instant, which is the single behaviour a hotel guest judges
+the product by. A cap would trade a few hundred MB of address space (now 167.5 MB
+cheaper per session, thanks to N4) for a minute of black screen on every return to
+a recently-watched channel.
+
+`test_b6_playgen.js` §4 **pins the uncapped state**, reading `MC_FIRST_GRACE` from
+the shipped backend and asserting that no cap exists. Adding one is therefore a
+deliberate act that requires those assertions to be edited in the same commit —
+which is the point of pinning it: the next person cannot cap it by accident.
+
+### N12. Invariants this round created — do not undo them silently
+
+* Every fetch to the head-end stays on `_NO_PROXY` (9 sites). A new raw
+  `urlopen()` re-opens ج‑۱.
+* Every ffmpeg spawn keeps `env=direct_env()`. Adding a second spawn site without
+  it re-opens ج‑۱b.
+* `direct_env()` must keep mutating nothing: it returns a copy.
+* `-fifo_size` stays `65536`. It is packets; `1000000` is 188 MB.
+* `detect_local_ip()` keeps asking the head-end first, and keeps **both** loopback
+  guards; `local_subnet()` keeps rejecting `127.` and `169.254.` bases.
+* `check()` must **not** regain an early multicast kill (N6).
+* `StreamSession.__init__` keeps re-deriving `protocol` from the URL for the http
+  branch too (N7).
+* `playItem` keeps its generation token with a guard after **every** await, and
+  `stopVideo` keeps `reportPlaying("")` gated on `hideScreen !== false` (N8).
+* The udp ordering `MC_FIRST_GRACE 75 < manifestLoadingTimeOut 85 000 < _playW
+  88 000` must hold; it is asserted cross-file.
+* `do_GET`/`do_POST`/`do_OPTIONS` keep the `_origin_refusal()` gate, and
+  `do_OPTIONS` must not regain any `Access-Control-Allow-*` header (N9).
+
+### N13. Verification
+
+`env=` was added to the ffmpeg spawn **after** the first full regression of this
+round, so the entire set was re-run against the final code — and the two live
+backends were restarted with it first, because a smoke run against a stale process
+proves nothing about the shipped file.
+
+New this round (**200 assertions**):
+
+| suite | result | item |
+| --- | --- | --- |
+| `test_e1_proxy_bypass.py` | **9 / 0** | ج‑۱ |
+| `test_e2_ffmpeg_proxy_env.py` | **15 / 0** | ج‑۱b (incl. the real-ffmpeg negative control) |
+| `test_b4_fifo_unit.py` | **17 / 0** | ب‑۴ |
+| `test_a1_local_ip.py` | **21 / 0** | آ‑۱ + `local_subnet()` |
+| `test_b2_cold_group.py` | **35 / 0** | ب‑۲ + the timer ordering |
+| `test_b5_protocol_label.py` | **56 / 0** | ب‑۵ |
+| `test_d1_origin_gate.py` | **21 / 0** | د‑۱ |
+| `test_b6_playgen.js` | **26 / 0** | ب‑۶ + ب‑۷ + ب‑۳'s pinned state |
+
+Everything that already existed, re-run green after the final edit:
+`test_n1_proxy_scheme` 39/0, `test_m2_reconnect` 21/0, `test_m4_epg_id` 19/0,
+`test_ws` ALL PASS, `test_p1_vlc_dedupe` 29/0, `test_p4_stale_error` 11/0,
+`test_p3_start_latency` 7/0, `test_p2_hd_dropout` 21/0, `test_h7_eof` PASS;
+JS `test_picker` 48 PASS, `test_h8_ended` PASS, `test_ad` 0 errors,
+`test_p1_vlc_spawn` ERRORS(0), `test_slim_boot` ALL PASS. **Zero suites failing.**
+
+End-to-end against live backends, residential `BASE=http://127.0.0.1:8799` →
+**ERRORS (0)** with the same ten named hotel-mode skips as round 49; hotel
+`BASE=…:8800` → **ERRORS (0)**, `boot screen = scr-bootvideo`, eight tiles. Real
+media: `/proxy` for «شبکه یک» → **200 / 794,488 B**; `/stream/play` → 200
+playlist; `udp://224.3.0.3:10003` → **500 with a named failure, not a hang**
+(this sandbox has no multicast, so a named 500 *is* the expected assertion).
+
+`_userdata/backend.log` after all of it: **0 tracebacks**, **50 `ready=True`
+sessions**, and every `blocked` line a legitimate gate hit — 33 non-http(s)
+source, 20 non-playable source, 12 `GET /api/build`, 8 non-http(s) playlist url,
+7+5+2+1 path-injection attempts, 6 refused `POST /api/settings`, 3 refused
+`OPTIONS`. Not one of them names a legitimate scheme, host or head-end path.
+
+`node --check`, `bash -n` and `pyflakes` are clean over the touched files; the
+pyflakes pass enumerates with `find`, not `git ls-files`, because a gate reading
+the index cannot see untracked new work.
+
+### N14. Not done
+
+* **ب‑۳'s session cap** — confirmed, deliberately not applied (N11).
+* **DNS rebinding** — not closed by an Origin rule; needs a Host allowlist, whose
+  failure mode is total (N9).
+* Whether the field's Windows **registry** proxy ever reaches ffmpeg's
+  environment, i.e. whether ج‑۱b bites today rather than on the day someone
+  exports the variable. Answering it needs a field capture of `ffmpeg`'s
+  environment from a real box.
+* Whether ffmpeg **4.2.2** documents `-fifo_size` in the same unit (N4).
+* **N4 / الف‑۴** — the unbounded `mc-probe` fan-out, still open from §M5.
+* No size cap on `http_get()`'s `r.read()`; `playlist_for()` blocks up to 80 s for
+  a multicast channel. Both open from round 49.
+* The round-46 field question is still unanswered: is the HD drop a
+  freeze-that-self-recovers (P2-A) or an error screen until restart (P4)? The two
+  have different fixes and only a field capture can separate them.
+* Tier B's VLC plugin prune (~30 MB) and the slim bundle's on-demand VLC fetch
+  remain unapplied and unexercised in-sandbox respectively.

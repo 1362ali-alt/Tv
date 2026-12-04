@@ -256,17 +256,75 @@ class Settings(object):
 
 
 def detect_local_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    """The IPv4 this box would use to reach the head-end.
+
+    A UDP connect() transmits nothing - it only asks the routing table which
+    source address it would use - so the destination is purely a question, and
+    which question is asked decides the answer. External review item آ‑۱ (round
+    50) is right that asking about 10.255.255.255 answers "which NIC owns the
+    DEFAULT route", while detect_network() takes the MAC from the highest-ranked
+    WIRED adapter: on a two-NIC machine the reported ip and the reported
+    mac/iface can describe different adapters, and the 2026-11-30 field box was
+    exactly that shape (its blind wired adapter was the one whose address got
+    reported while multicast flowed elsewhere).
+
+    Asking about the head-end instead answers the question this product cares
+    about, and it is strictly additive - the old question is still asked second,
+    then the hostname, then the loopback, so the result can improve but never
+    regress. Measured in a network namespace with no default route but a route
+    to the head-end's subnet (the isolated-IPTV-VLAN shape, src pinned to
+    10.99.1.5):
+
+        connect(("10.255.255.255", 1)) -> OSError (no route)   <- today's answer
+        connect(("10.21.0.10", 1))     -> 10.99.1.5            <- the useful one
+        the shipped function           -> 127.0.1.1 (hostname fallback)
+
+    So on such a box GetRoomInfo/UpdateClient tell the platform ip=127.0.1.1,
+    local_subnet() sweeps 127.0.1.1-254 instead of the LAN, and mcast_ifaces()
+    loses its first candidate - none of which a technician can spot, because
+    every one of them looks like a plausible loopback.
+
+    Two guards are load-bearing and were measured, not assumed. A loopback
+    DESTINATION must be skipped: server_ip is 127.0.0.1 both in the smoke
+    environment and in the field's mscore config (streamMediaIp 127.0.0.1:8261),
+    and connect(("127.0.0.1", 1)) happily returns 127.0.0.1, which would be a
+    regression rather than a fix. A loopback RESULT is rejected for the same
+    reason. inet_aton is used rather than check_ipaddress() only because the
+    latter is defined 700 lines below this function and this one can be reached
+    from a background thread.
+
+    This cannot change which interface multicast joins on: udp_bind_url() pins
+    only to MULTICAST["iface"], the address the probe PROVED flows, and
+    mcast_ifaces() enumerates every IPv4 the machine owns, so this reorders the
+    first candidate at most and the probe still decides.
+    """
+    st = globals().get("SETTINGS")
     try:
-        s.connect(("10.255.255.255", 1))
-        return s.getsockname()[0]
+        head = str(st.get("server_ip") or "").strip() if st else ""
     except Exception:
+        head = ""
+    for dest in (head, "10.255.255.255"):
+        if not dest or dest.startswith("127."):
+            continue
         try:
-            return socket.gethostbyname(socket.gethostname())
+            socket.inet_aton(dest)      # a hostname would make connect() resolve
+        except Exception:               # DNS on a path that must stay instant
+            continue
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ip = ""
+        try:
+            s.connect((dest, 1))
+            ip = s.getsockname()[0]
         except Exception:
-            return "127.0.0.1"
-    finally:
-        s.close()
+            ip = ""
+        finally:
+            s.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except Exception:
+        return "127.0.0.1"
 
 
 def _mac_fallback():
@@ -426,6 +484,39 @@ TIMEOUT = 8.0
 # machine behind a PAC/proxy would otherwise send every head-end call (even to
 # 10.x LAN addresses) into the proxy and time out. Pin the opener to direct.
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# The same policy has to cover the CHILD processes, and it did not. ffmpeg
+# honours the http_proxy/all_proxy ENVIRONMENT variables (it documents
+# "-http_proxy  <string>  set HTTP proxy to tunnel through"), so a remux
+# inherits whatever proxy the environment names and tunnels a LAN head-end
+# request through it. MEASURED in this sandbox with http_proxy=http://127.0.0.1:1
+# exported before the backend started: every remuxed channel died with
+#   ffmpeg exit 145 [tcp @ ...] Connection to tcp://127.0.0.1:1 failed:
+#   Connection refused | Error opening input file
+#   http://127.0.0.1:8030/iptv2/vod/test.ts
+# while the same channel against a backend started WITHOUT those variables
+# returned a valid playlist and its segment. The remuxed set is essentially the
+# whole live line-up (184 of the field's 186 channels are pure multicast), so
+# this is a total loss of picture rather than a degraded one. It is external
+# review item ج‑۱ reached through the child process instead of urllib, and
+# install/launch.ps1's Invoke-LocalApi already learned the identical lesson for
+# PowerShell - "Invoke-WebRequest honours the Windows proxy (Psiphon/Nova live
+# on the field machines)" - by setting Proxy=$null.
+# Honest scope note: Windows keeps the system proxy in the REGISTRY, not in the
+# environment, and getenv() does not see it, so this is not proven to bite the
+# field today. What is proven is that a machine which does export those
+# variables loses every remuxed channel, and that "direct, always" now covers
+# the child too - so no environment can silently re-route the media path.
+PROXY_ENV_KEYS = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+                  "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY")
+
+
+def direct_env(base=None):
+    """os.environ with every proxy variable removed - for spawning ffmpeg."""
+    env = dict(os.environ if base is None else base)
+    for k in PROXY_ENV_KEYS:
+        env.pop(k, None)
+    return env
 
 
 def http_get(url, timeout=TIMEOUT, binary=False, headers=None):
@@ -1028,9 +1119,21 @@ def default_gateway():
 
 
 def local_subnet(ip=None):
-    """/24 neighbours of our own address, in the order a technician would try."""
+    """/24 neighbours of our own address, in the order a technician would try.
+
+    The loopback guard is part of external review item آ‑۱ (round 50). When
+    detect_local_ip() found no route it fell back to the hostname, which on a
+    Debian-style hosts file is 127.0.1.1 - and this function rejected APIPA but
+    not loopback, so it handed ServerDiscovery 253 neighbours in 127.0.1.0/24
+    to probe (measured: base=127.0.1.1, 253 hosts, first 127.0.1.2). No head-end
+    has ever answered on loopback, so that sweep could only cost time on a box
+    that was already failing to find its server. detect_local_ip() now asks about
+    the head-end first and returns a real address far more often; this guard is
+    the belt behind that brace, and it is additive - a non-loopback address
+    behaves exactly as before.
+    """
     ip = ip or NETWORK.get("ip") or detect_local_ip()
-    if not check_ipaddress(ip) or ip.startswith("169.254."):
+    if not check_ipaddress(ip) or ip.startswith(("169.254.", "127.")):
         return ip, []
     base = ip.rsplit(".", 1)[0]
     hosts = ["%s.%d" % (base, i) for i in range(1, 255) if "%s.%d" % (base, i) != ip]
@@ -2867,6 +2970,23 @@ MULTICAST["ever"] = False
 # from "the whole network is blind" (field 2026-11-30, GEM SPORT 2 HD).
 MC_SEEN = []
 
+MC_URL_RE = re.compile(r"(?:udp|rtp)://@?([^:/?@]+):(\d+)", re.I)
+
+
+def mc_url_key(url):
+    """(group, port) for a udp/rtp url, else None - the only safe way to compare
+    two multicast urls.
+
+    The field sends both `udp://224.3.0.3:10003` and `udp://@224.3.0.3:10003`,
+    and norm_media_url() only rewrites the single-slash `udp:/@...` shape, so a
+    raw string comparison can silently fail to match a channel against its own
+    probe result. _multicast_probe() already parses with this pattern; using the
+    same one here keeps the watchdog and the probe in agreement (external review
+    item ب‑۲, round 50).
+    """
+    m = MC_URL_RE.match((url or "").strip())
+    return (m.group(1).lower(), int(m.group(2))) if m else None
+
 # Field capture 23:08: the launcher's one-shot UAC never fired because port
 # 8787 was already held by the self-updated INSTALLED copy serving from its
 # own folder - the new folder's launch.ps1 never ran at all. So firewall
@@ -3037,7 +3157,8 @@ def probe_timeshift_background():
                 return
             TIMESHIFT["base"] = base
             try:
-                with urllib.request.urlopen(base, timeout=2) as r:
+                # external review item ج‑۱: direct, like every other fetch here
+                with _NO_PROXY.open(base, timeout=2) as r:
                     TIMESHIFT["root"] = "/ -> HTTP %s %r" % (
                         r.status, r.read(24))
             except Exception as e:
@@ -3046,7 +3167,9 @@ def probe_timeshift_background():
                 for cand in TS_PATH_CANDIDATES:
                     u = base + cand.replace("{n}", str(n))
                     try:
-                        with urllib.request.urlopen(u, timeout=2) as r:
+                        # external review item ج‑۱: direct, like every other
+                        # fetch here - a timeshift server is always on the LAN
+                        with _NO_PROXY.open(u, timeout=2) as r:
                             body = r.read(256)
                             ct = (r.headers.get("Content-Type") or "").lower()
                         if (body[:7] == b"#EXTM3U" or body[:1] == b"\x47"
@@ -3386,6 +3509,29 @@ class StreamSession(object):
             protocol = "udp"
         elif source.startswith("rtsp://"):
             protocol = "rtsp"
+        elif re.match(r"https?://", source or "", re.I):
+            # External review item ب‑۵ (round 50): the correction above is
+            # one-directional, and the gap is the same outage M2 was written to
+            # prevent, reached from the other side. A label of "udp"/"rtp"/"rtsp"
+            # on an http source survives it, and start() then hands ffmpeg
+            # -buffer_size/-fifo_size/-overrun_nonfatal/-timeout (or
+            # -rtsp_transport) for an http input.
+            # MEASURED, not assumed - a real TS (tools/mock_media/safe.ts) served
+            # over http to ffmpeg 9.0.2, `-c copy -f mpegts /dev/null`:
+            #   no extra options      -> exit 0 (clean)
+            #   + the udp option set  -> exit 8, "Option buffer_size not found."
+            #   + -rtsp_transport tcp -> exit 8, "Option rtsp_transport not found."
+            #   + the http reconnect opts -> exit 0 (clean)
+            # So a mislabel is a total failure to open the input: no picture, and
+            # an error string no viewer can act on.
+            # The page cannot produce this: beanSources() pairs every url with
+            # classify(url) (`out.push([u, classify(u)])`), so proto always
+            # agrees with src. /stream/play takes proto from the query string
+            # though, so a hand-crafted request to this 127.0.0.1 listener can,
+            # which is the same confused-deputy shape round 49 gated. classify()
+            # returns hls/mpegts/http here, none of which select a udp or rtsp
+            # option, so for any label the page can send this line is a no-op.
+            protocol = classify(source)
         self.protocol = protocol
         self.mode = mode if mode in ("copy", "transcode") else "copy"
         self.escalated = False
@@ -3553,8 +3699,37 @@ class StreamSession(object):
             # the socket timeout killed the process first. Hold ONE join for the
             # grace the warm-up needs instead: the picture appears the instant
             # the head-end starts sending, with no gap and no rejoin.
+            # External review item ب‑۴ (round 50): -fifo_size is NOT bytes. Its
+            # own help line reads "set the UDP circular buffer size (in 188-byte
+            # packets) (default 28672)", so the 1000000 this line has carried
+            # since commit 649a7cf - whose message announced "-fifo_size 1M" -
+            # asked for 188 MB, not 1 MB. Measured here on 9.0.2, sampling
+            # /proc/<pid>/status while ffmpeg sat on a silent udp group:
+            # VmSize 200860 kB -> 379188 kB, i.e. ~174 MB of address space
+            # reserved per udp session, while VmRSS stayed flat at ~25 MB
+            # (identical to the default), because the ring is only committed as
+            # data flows. Two reasons this is safe to shrink rather than a
+            # tuning knob someone measured: the ring can never have been filling
+            # - 188 MB is ~150 s of a 10 Mbit/s feed, and live TV here is not
+            # two minutes behind, which is itself the proof it stays near-empty;
+            # and the socket buffer above (-buffer_size, raised on P2's measured
+            # 425984-byte grant) is what actually absorbs network bursts. 65536
+            # packets = 12.3 MB, still 2.3x ffmpeg's own default, bounded, and a
+            # power of two. It also caps how far a stalled muxer can let live
+            # playback drift (seconds, not minutes). -overrun_nonfatal 1 still
+            # means an overrun degrades instead of aborting the session.
+            # NOT verified in-sandbox: whether ffmpeg 4.2.2 (the field build,
+            # shipped as vendor/ffmpeg.exe) documents the same unit - only
+            # 9.0.2's help was read here, and a Windows binary cannot run in
+            # this Linux sandbox. The value chosen is inside both versions'
+            # documented range either way. Measured with the new value: VmSize
+            # 207628 kB, i.e. +6.6 MB over ffmpeg's default and a 167.5 MB
+            # reduction per udp session; VmRSS moved by <=52 kB across all three
+            # values (25044/25056/25096 kB), which is noise. The deltas track
+            # fifo_size x 188 to within 0.2 MB, and that agreement is what
+            # settles the unit beyond argument.
             args += ["-buffer_size", "8388608",   # HD feeds burst; 2 MB dropped
-                     "-fifo_size", "1000000",
+                     "-fifo_size", "65536",
                      "-overrun_nonfatal", "1",
                      "-timeout", str(self.socket_timeout_us())]
         if re.match(r"https?://", self.source or "", re.I):
@@ -3598,6 +3773,10 @@ class StreamSession(object):
         try:
             self.proc = subprocess.Popen(
                 args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                # external review item ج‑۱b (round 50): see direct_env() - an
+                # inherited http_proxy makes ffmpeg tunnel the head-end request
+                # through it and every remuxed channel dies with exit 145.
+                env=direct_env(),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception as e:
             self.error = str(e)
@@ -3812,28 +3991,6 @@ class StreamSession(object):
                     # arriving beats any probe.
                     MULTICAST["ever"] = True
             grace = self.stall_grace()
-            # dead-group early fail: the parallel probe joins THIS group plus
-            # neighbours; 0 B here while neighbours flow means the head-end
-            # simply is not transmitting it - say so in ~10 s instead of
-            # making the viewer wait out the whole grace (GEM SPORT 2 HD).
-            if (self.is_mc and self.first_media is None
-                    and time.time() - self.started > 10
-                    and not self.restarting):
-                groups = MULTICAST.get("groups") or []
-                mine = next((x for x in groups
-                             if x.get("url") == self.source), None)
-                flowed = [x for x in groups
-                          if x.get("url") != self.source
-                          and (x.get("bytes") or 0) > 0]
-                if mine is not None and not (mine.get("bytes") or 0) \
-                        and flowed:
-                    self.error = ("no-data: multicast group dead (probe 0 B "
-                                  "while %d neighbour group(s) flowed)"
-                                  % len(flowed))
-                    CONNECTION.note("stream watchdog: %s group dead per probe"
-                                    % self.key)
-                    self.stop()
-                    return
             if time.time() - self.started > grace:
                 # ALIVE but producing nothing: the source delivers 0 bytes and
                 # ffmpeg parks on the read. Before this watchdog that state had
@@ -3843,12 +4000,57 @@ class StreamSession(object):
                 newest = self.newest_media()
                 idle_for = time.time() - (newest or self.started)
                 if idle_for > grace and not self.restarting:
+                    verdict = self.probe_verdict()
                     self.error = ("no-data: source delivered nothing for %d s "
-                                  "(stalled ffmpeg killed by watchdog)%s"
-                                  % (int(idle_for), self.rcvbuf_note()))
-                    CONNECTION.note("stream watchdog: %s stalled %ds - killing"
-                                    % (self.key, int(idle_for)))
+                                  "(stalled ffmpeg killed by watchdog)%s%s"
+                                  % (int(idle_for), verdict, self.rcvbuf_note()))
+                    CONNECTION.note("stream watchdog: %s stalled %ds - killing%s"
+                                    % (self.key, int(idle_for),
+                                       " (group dead per probe)" if verdict
+                                       else ""))
                     self.stop()
+
+    def probe_verdict(self):
+        """What the multicast probe says about THIS group - a message suffix, "".
+
+        External review item ب‑۲ (round 50). This evidence used to be a KILL at
+        ~10 s ("0 B here while a neighbour flows, so the head-end is not
+        transmitting it"), and that verdict is unsound on this head-end:
+        _multicast_probe() counts bytes for 3 s per group, while the field
+        captures behind MC_FIRST_GRACE show a group starting to flow 45-60 s
+        after its FIRST IGMP join. A 3 s probe cannot tell a cold group from a
+        dead one, so zapping from a warm channel to a never-watched one presented
+        exactly that signature for the whole warm-up and the early fail killed
+        the one join MC_FIRST_GRACE=75 exists to hold - then _restart() dropped
+        the membership and re-joined, which P3 already recorded as risking to
+        step over the moment the group goes warm. Two further reasons the old
+        evidence was weaker than it looked: schedule_multicast_probe() probes the
+        FIRST THREE multicast urls of the channel list, so "mine" is often a
+        different channel's result, and at t+10 s that probe may not have
+        finished, leaving the previous probe's numbers in MULTICAST["groups"].
+
+        Picking a bigger threshold cannot make an early kill safe either: 75 s IS
+        the warm-up bound (60 s) plus margin, so any earlier kill eats that
+        margin. The evidence is still worth having, so it now NAMES the cause
+        when the grace itself expires instead of shortening the wait - a
+        genuinely dead group (GEM SPORT 2 HD, the case this was written for)
+        still reports "multicast group dead (probe 0 B while N neighbour
+        group(s) flowed)" instead of the generic stall line, at 75 s rather than
+        10 s, and no channel that would have played is killed early.
+        """
+        if not self.is_mc or self.first_media is not None:
+            return ""
+        key = mc_url_key(self.source)
+        if not key:
+            return ""
+        groups = MULTICAST.get("groups") or []
+        mine = next((g for g in groups if mc_url_key(g.get("url")) == key), None)
+        flowed = [g for g in groups
+                  if mc_url_key(g.get("url")) != key and (g.get("bytes") or 0) > 0]
+        if mine is None or (mine.get("bytes") or 0) or not flowed:
+            return ""
+        return ("; multicast group dead per probe (0 B while %d neighbour "
+                "group(s) flowed)" % len(flowed))
 
     def _restart(self):
         time.sleep(1.0)
@@ -4611,8 +4813,79 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
+    # ---- local-API origin gate (external review item د‑۱, round 50) ----
+    def _host_name(self):
+        """The Host header's host, without any port, IPv6 brackets stripped."""
+        h = (self.headers.get("Host") or "").strip().lower()
+        if h.startswith("["):
+            return h.split("]", 1)[0].lstrip("[")
+        return h.rsplit(":", 1)[0] if ":" in h else h
+
+    def _origin_refusal(self):
+        """Why this request's Origin is not ours - "" when it is acceptable.
+
+        This listener is loopback-only (IPTV_HOST defaults to 127.0.0.1 and
+        install/launch.ps1:330 pins it), which stops the LAN but not the browser
+        on the same machine - and that browser is a guest's, pointed at the open
+        internet. Any page it visits can address 127.0.0.1:8787 directly.
+
+        Two facts made that worse than a plain CSRF. do_OPTIONS answered every
+        preflight with Access-Control-Allow-Origin: * plus Allow-Headers: *, so
+        a cross-origin page was actively GRANTED permission to POST
+        application/json here; and do_POST parses the body with json.loads
+        whatever the Content-Type, so even a "simple" text/plain POST - no
+        preflight at all - reached every state-changing route, /api/settings
+        included. A guest page could therefore move the box to a rogue head-end.
+        Reading responses was already impossible: _send() sets no
+        Access-Control-Allow-Origin, so only the write half was open - which is
+        the half that can take the picture away.
+
+        The rule is the narrow one this deployment can prove. The page is served
+        by this same listener (do_GET routes "/" and "/web/"), the launcher opens
+        it as http://127.0.0.1:<port>/ in Edge --app mode, so a real request has
+        either no Origin (a same-origin GET, a media element, VLC, PowerShell's
+        Invoke-LocalApi, curl) or a loopback Origin. Anything else is refused.
+        An Origin whose host equals the Host we were reached by is also accepted,
+        so a reverse-proxied or previewed deployment keeps working - that clause
+        is why this is not a plain loopback allowlist.
+
+        Deliberately NOT done: a Host-header allowlist, which is the only thing
+        that would also close DNS rebinding (a page whose domain resolves to
+        127.0.0.1 arrives with matching Host and Origin, so it passes every rule
+        above and is same-origin for CORS purposes). A wrong Host verdict returns
+        403 for the CHANNEL LIST as well, i.e. it would take the whole app down
+        rather than one request, so it is recorded in the register as an open
+        item with its safe shape instead of being guessed at here.
+        """
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return ""                       # not a browser, or a same-origin GET
+        if origin.lower() == "null":
+            # A sandboxed iframe on any website sends exactly this, so accepting
+            # it would leave the hole open. Nothing in this deployment produces
+            # it: the launcher opens an http:// URL, never file://.
+            return "Origin: null (sandboxed or file:// context)"
+        try:
+            oh = (urllib.parse.urlsplit(origin).hostname or "").lower()
+        except Exception:
+            oh = ""
+        if not oh:
+            return "Origin without a host: %r" % origin[:80]
+        if oh in ("127.0.0.1", "localhost", "::1"):
+            return ""
+        if oh == self._host_name():
+            return ""                       # same-origin behind a proxy/preview
+        return "cross-origin request from %r" % origin[:120]
+
+    def _refuse_origin(self, why):
+        append_log("blocked %s %s: %s" % (self.command, self.path[:120], why))
+        self._json({"ok": False, "error": "forbidden", "reason": why}, code=403)
+
     # ---- routing ----
     def do_GET(self):
+        why = self._origin_refusal()
+        if why:
+            return self._refuse_origin(why)
         u = urllib.parse.urlsplit(self.path)
         path = u.path
         q = urllib.parse.parse_qs(u.query)
@@ -4831,6 +5104,9 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def do_POST(self):
+        why = self._origin_refusal()
+        if why:
+            return self._refuse_origin(why)
         u = urllib.parse.urlsplit(self.path)
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else b""
@@ -5112,7 +5388,20 @@ class Handler(BaseHTTPRequestHandler):
             headers["Range"] = range_header
         try:
             req = urllib.request.Request(src, headers=headers)
-            r = urllib.request.urlopen(req, timeout=20)
+            # External review item ج‑۱ (round 50): this is the ONLY media path
+            # that used a raw urlopen(), and a raw urlopen consults the Windows
+            # system proxy/PAC. Measured with a recording proxy in front of a
+            # live origin: urlopen() sent the request to the proxy as an
+            # absolute-URI GET and came back 502, while _NO_PROXY.open() reached
+            # the origin directly and returned the bytes. The failure mode is the
+            # worst kind for this product - every head-end API call goes through
+            # _NO_PROXY and succeeds, so the app looks connected, lists channels
+            # and shows EPG, while the picture never arrives. The module's own
+            # policy comment above _NO_PROXY already said "pin the opener to
+            # direct"; this site simply never followed it. The APK's OkHttp does
+            # not consult a proxy for any of it either, so direct is also the
+            # faithful behaviour.
+            r = _NO_PROXY.open(req, timeout=20)
         except urllib.error.HTTPError as e:
             r = e
         except Exception as e:
@@ -5159,9 +5448,19 @@ class Handler(BaseHTTPRequestHandler):
         return self._proxy_http(src, self.headers.get("Range"))
 
     def do_OPTIONS(self):
-        self._send(204, b"", extra={"Access-Control-Allow-Origin": "*",
-                                    "Access-Control-Allow-Headers": "*",
-                                    "Access-Control-Allow-Methods": "GET,POST,OPTIONS"})
+        # External review item د‑۱ (round 50): this used to answer EVERY
+        # preflight with Access-Control-Allow-Origin: * and Allow-Headers: *,
+        # which is a grant, not a courtesy - it is what let a cross-origin page
+        # POST application/json to a loopback listener that has no other
+        # authentication. The page this API belongs to is served by this same
+        # listener, so its requests are same-origin and never preflight; nothing
+        # legitimate needs a CORS grant here. A stranger's preflight now gets no
+        # Access-Control-Allow-Origin at all, so the browser stops the request
+        # before it is sent, and the refusal is logged like any other.
+        why = self._origin_refusal()
+        if why:
+            return self._refuse_origin(why)
+        self._send(204, b"", extra={"Allow": "GET,POST,OPTIONS"})
 
 
 def _pid_identity(pid):
