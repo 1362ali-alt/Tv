@@ -2887,7 +2887,19 @@ function pollEpg(item) {
 /* ------------- v2.7.2.06: EPG (LivePlayerWithEpgActivity) ------------- */
 async function setupEpg(item) {
   const btn = $("#btn-epg");
-  const on = !!(S.settings && S.settings.epg) && S.playerCtx && S.playerCtx.kind === "live";
+  // M4 (round 48): liveId is an INTEGER in the APK - getEpgInfoData(int p4, …)
+  // is fed ((LiveTV) programsList.get(currentPosition)).getId(), so a
+  // non-numeric id is not something the APK can even express. Channels imported
+  // from a local M3U get ids like "m3u-7" (parse_m3u), and this used to forward
+  // that to GetLiveEPG: a request the building head-end can never answer, which
+  // the mock answered with an unhandled ValueError and a 500. Such a channel
+  // simply has no building EPG, so the button is not offered at all - a button
+  // that always yields an empty panel is worse than no button. The backend
+  // guards the same thing independently, since it is the one place every caller
+  // passes through. Playback is untouched: EPG is metadata beside the picture.
+  const headEndId = /^\d+$/.test(String((item && item.id) || "").trim());
+  const on = !!(S.settings && S.settings.epg) && headEndId
+             && S.playerCtx && S.playerCtx.kind === "live";
   if (btn) btn.hidden = !on;
   S.epg = []; S.epgIndex = -1;
   if (!on) { $("#epg-panel").hidden = true; $("#epg-detail").hidden = true; return; }

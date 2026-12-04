@@ -10,7 +10,10 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 MEDIA = os.path.join(HERE, "mock_media")
 os.makedirs(MEDIA, exist_ok=True)
-PORT = 8030
+# M4 (round 48): overridable so a test can run its own instance on a free port
+# instead of fighting whatever is already on 8030. The default is unchanged, so
+# every existing invocation behaves exactly as before.
+PORT = int(os.environ.get("MOCK_PORT", "8030"))
 
 NOW = lambda: int(time.time() * 1000)
 
@@ -731,7 +734,19 @@ class H(BaseHTTPRequestHandler):
             return self._j({"list": FOOD_ORDERS})
         # ---- v2.7.2.06 endpoints ----
         if p == "/iptv2/manager/GetLiveEPG":
-            return self._j(epg_for(int(q.get("liveId", ["1"])[0] or 1)))
+            # M4 (round 48): liveId is an integer in the APK
+            # (getEpgInfoData(int p4, ...)). The port used to forward the ids it
+            # synthesises for locally imported M3U channels ("m3u-7"), and this
+            # route raised an unhandled ValueError and answered 500 - which hid
+            # the real finding behind a harness traceback. An id that is not a
+            # positive integer now yields an empty guide, the way a head-end that
+            # has no such channel would.
+            raw = (q.get("liveId", ["1"])[0] or "").strip()
+            try:
+                lid = int(raw)
+            except ValueError:
+                lid = 0
+            return self._j(epg_for(lid) if lid > 0 else [])
         if p == "/iptv2/manager/GetServiceOrder":
             return self._j(SERVICE_ORDERS)
         if p == "/iptv2/manager/GetClothingType":

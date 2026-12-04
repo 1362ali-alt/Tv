@@ -70,7 +70,7 @@ if [ "$MODE" = "source" ]; then
        tools/smoke/test_p2_hd_dropout.py tools/smoke/test_p3_start_latency.py \
        tools/smoke/test_p4_stale_error.py \
        tools/smoke/test_slim_boot.js \
-       tools/smoke/test_m2_reconnect.py \
+       tools/smoke/test_m2_reconnect.py tools/smoke/test_m4_epg_id.py \
        tools/smoke/package.json tools/smoke/package-lock.json \
        "$STAGE/PARDIK-SOURCE/smoke/" 2>/dev/null || true
     cat > "$STAGE/PARDIK-SOURCE/TESTING.txt" <<'TEOF'
@@ -145,6 +145,18 @@ No head-end, no ffmpeg and no Windows are needed for the unit/wire tests.
    rtsp_timeout_opt() probes -stimeout vs -timeout, because an option ffmpeg does
    not know is not ignored - it prevents startup. Verified stable across ffmpeg
    4.2.2 (the shipped Windows binary) and 9.0.2.
+
+8. The programme-guide id guard (no server needed; it starts its own mock):
+       python3 smoke/test_m4_epg_id.py
+   19 assertions. GetLiveEPG's liveId is an int in the APK
+   (getEpgInfoData(int p4, ...) fed LiveTV.getId()), but channels imported from a
+   local M3U file get ids like "m3u-7", which the port used to forward to the
+   head-end - a request that can never succeed. The test spies on api_get to prove
+   nine non-integer forms are skipped with NO call to the head-end, four genuine
+   ids are still forwarded and forwarded as an int, and the mock still returns a
+   real six-programme guide for liveId=1 - the guard must not over-reach. It runs
+   its own mock instance on a free port (MOCK_PORT), so it needs nothing started
+   by hand.
 
 DEFECTS_R39.md is the register: every item cites the decompiled class and line
 it came from and the file:line it was fixed in, including the ones that were

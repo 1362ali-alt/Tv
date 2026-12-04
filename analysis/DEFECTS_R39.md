@@ -1510,7 +1510,57 @@ self-terminates in 57 s with exit 0 and the same assertions
 (`windows added by the 5-trigger cascade: 1`, `ERRORS (0)`). Test-only; no effect
 on the app.
 
-### L4. An environment artifact worth recording, because it looks like a bug
+### L4. M4 — `GetLiveEPG` was asked about channels the head-end cannot know
+
+Found by reading the backend's own console log after a full suite run: the mock
+head-end raised an unhandled `ValueError` and answered **500** to
+
+```
+GET /iptv2/manager/GetLiveEPG?liveId=m3u-7
+```
+
+The APK types this parameter. `LivePlayerWithEpgActivity.getEpgInfoData` is
+declared `private void getEpgInfoData(int p4, boolean p5)`, builds
+`getUrl("GetLiveEPG") + "?liveId=" + p4`, and its caller passes
+`((LiveTV) programsList.get(currentPosition)).getId()`. A non-numeric `liveId` is
+therefore something the APK **cannot express** — the type system forbids it.
+
+This port could express it. `parse_m3u()` gives channels imported from a local M3U
+file ids of the form `"m3u-%d"`, and `setupEpg()` forwarded `item.id` verbatim, so
+the backend sent `liveId=m3u-7` to a head-end that has no such channel. The request
+could never succeed: it is malformed on arrival. The page's existing guard
+(`S.playerCtx.kind === "live"`) did not exclude these, because an imported channel
+*is* a live channel — it is simply not one of the building's.
+
+Two effects, neither of them playback:
+* a wasted, always-failing head-end request for every imported channel the
+  resident opens;
+* the mock answered it with a 500 and a traceback, which **hid the finding behind a
+  harness error** for as long as the mock stayed up — the reason it was only caught
+  now, on reading the log rather than a test result.
+
+**Fix, in two independent places.** `Api.get_live_epg()` now parses `liveId` and
+returns `[]` without contacting the head-end unless it is a positive integer,
+logging `GetLiveEPG skipped: liveId=… is not a head-end channel id`. The backend is
+the right place for the authoritative guard because it is the one point every
+caller passes through. `setupEpg()` in app.js independently hides the EPG button
+for such a channel (`/^\d+$/` on the id): an imported channel has no building
+programme guide, and a button that always yields an empty panel is worse than no
+button. The mock's route was hardened the same way, so a stray non-numeric id
+degrades to an empty guide with HTTP 200 the way a real head-end would, instead of
+crashing — and `PORT` became `MOCK_PORT`-overridable (default unchanged at 8030) so
+a test can run its own instance on a free port.
+
+`tools/smoke/test_m4_epg_id.py` pins both halves, including the direction that
+matters most: the guard must not over-reach. It asserts nine non-integer forms are
+skipped **without any forwarded call** (spying on `api_get`), four genuine ids are
+still forwarded — and forwarded as an `int`, not a string — and that the mock still
+returns a real six-programme guide for `liveId=1`.
+
+EPG is metadata displayed beside the picture and is never part of the stream path,
+so this cannot affect playback; the full suite was re-run anyway (§L6).
+
+### L5. An environment artifact worth recording, because it looks like a bug
 
 The Linux `vendor/ffmpeg` from imageio-ffmpeg 0.4.9 (4.2.2-static) **segfaults on
 any MPEG-TS demux in this sandbox** — exit 139, with no banner printed. Scope
@@ -1538,14 +1588,17 @@ runtime and were checked on both, which is why the gap is tolerable — but a
 4.2.2-only behaviour would not be caught here, and cannot be, because 4.2.2 cannot
 demux a `.ts` in this environment at all.
 
-### L5. Verification
+### L6. Verification
 
 Regression run with the round-48 changes in place, backend on :8799 against the
-mock head-end on :8030 (`protocol=mscore`, the field's own protocol):
+mock head-end on :8030 (`protocol=mscore`, the field's own protocol). **The whole
+suite was then re-run after M4**, which touched app.js, the backend and the mock:
+every row below is the post-M4 result, and every test exited 0.
 
 | test | result |
 | --- | --- |
 | `test_m2_reconnect.py` (new) | **21 PASS / 0 FAIL** |
+| `test_m4_epg_id.py` (new) | **19 PASS / 0 FAIL** |
 | `test_picker.js` (incl. 7 M1 ordering cases + 6 helper assertions) | **48 PASS**, exit 0 |
 | `test_h7_eof.py` — finite http `.ts` still ends honestly | **PASS**, `restarts=2`, "source ended … (ffmpeg exit 0)" |
 | `test_h8_ended.js` — bounded replay, Persian panel | **PASS** |
@@ -1577,7 +1630,7 @@ Three pieces of direct evidence that M2 is live and safe, beyond the argv captur
    `-reconnect_delay_max 2` kept the window bounded instead of retrying forever,
    and P4's "a source that stays broken still fails loudly" still passes.
 
-### L6. Not done
+### L7. Not done
 
 * `skip_loop_filter=48` (the APK's category-2 option) was not ported. It is a
   *decoder* option, and the port copies video rather than decoding it

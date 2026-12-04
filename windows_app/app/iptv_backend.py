@@ -704,7 +704,31 @@ class Api(object):
 
     def get_live_epg(self, live_id):
         # v2.7.2.06: LivePlayerWithEpgActivity programme guide
-        return api_get("GetLiveEPG", {"liveId": live_id})
+        #
+        # M4 (round 48): liveId is an INTEGER in the APK. Its own signature is
+        # `private void getEpgInfoData(int p4, boolean p5)` and the caller passes
+        # `((LiveTV) programsList.get(currentPosition)).getId()`, so the type
+        # system forbids a non-numeric id - the APK cannot send one. This port
+        # could, because parse_m3u() gives locally imported channels ids like
+        # "m3u-7", and setupEpg() forwarded item.id verbatim. The head-end has
+        # no such channel, so the request could never succeed: it is malformed
+        # on arrival, and the mock head-end raised an unhandled ValueError on
+        # int("m3u-7") and answered 500.
+        #
+        # Guarded here rather than only in the page, because this is the one
+        # place every caller passes through. An imported channel simply has no
+        # building EPG, which is an empty list, not an error - so nothing is
+        # sent to the head-end at all. Playback is untouched: EPG is metadata
+        # shown beside the picture, never part of the stream path.
+        try:
+            n = int(str(live_id).strip())
+        except (TypeError, ValueError):
+            n = 0
+        if n <= 0:
+            append_log("GetLiveEPG skipped: liveId=%r is not a head-end channel "
+                       "id (an imported M3U channel has no building EPG)" % (live_id,))
+            return []
+        return api_get("GetLiveEPG", {"liveId": n})
 
     def get_food(self, type_id):
         return api_get("GetFood", {"typeId": type_id})
