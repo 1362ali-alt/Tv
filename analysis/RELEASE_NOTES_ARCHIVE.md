@@ -603,3 +603,535 @@ Drive (کامل): https://drive.google.com/file/d/13NWp2lAvvn5-C26dAkJyqJd6nWl_q
 Drive (سورس + سند): https://drive.google.com/file/d/1UOXnLTfOz9ZJVElvAhJrHsZFbfICgR1V/view
 
 
+
+
+---
+
+# Moved out of the release page in round 50
+
+The release body is capped at 125,000 characters by GitHub and round 50 needed room for
+its own section. The two rounds below were moved here **verbatim** when round 50 was
+published; nothing in them was edited, and both are still described in
+`dist/MANIFEST.json` (`round46_fixes`, `round46_method_correction`, `round47_fixes`,
+`round47_slim_build`) and in `analysis/DEFECTS_R39.md` (§I–§K).
+
+Their `Downloads (round NN — SUPERSEDED, links dead)` tables came with them. Every link
+in those two tables was already dead before the move.
+
+## Round 46 — the execution/playback path, re-reconciled against the field
+
+Field report driving this round: the news channels are good; **sometimes several
+VLC windows open for no reason**; the IRIB bouquet is good but **HD channels drop
+out** (the resident's own diagnosis is a weak cable); **some channels still do not
+run at all**; start-up of the working channels improved but **must improve
+further**.
+
+`analysis/HANDOFF_REPORT.md` open question #6 had already predicted the first of
+these in round 30 — "is there a state where the hand-off happens twice, or a
+hand-off to a dead group happens for no reason?" — and asked for exactly the
+audit that found it. Every item below was **reproduced or measured before it was
+changed**; nothing here is inferred from reading code.
+
+### P1 — several VLC windows for one channel (measured: 4, now 1)
+
+`play_with_vlc()` was an unconditional `subprocess.Popen` with **no record of the
+process it had just started**, so every call opened one more window. The page had
+**four** independent `POST /api/external_player` sites and **eight** triggers that
+reach `showPlayerError()` (hls.js fatal detail, setup exception, stall watchdog,
+audio-only detector, element error, the H8 stream-ended path, udp no-data, window
+js error). The udp recovery path sat **earlier in the function than the
+`S._vlcHanded` guard** and had no guard of its own, and nothing tore the internal
+player down after a successful hand-off — so it kept failing and kept asking.
+
+`tools/smoke/test_p1_vlc_spawn.js` drove a real udp channel through that cascade
+and counted **four identical spawns** — four windows, one channel, exactly the
+reported symptom. It also found that `S._vlcHanded` was set and **never cleared**,
+so a channel handed to VLC once could never be recovered again for the rest of the
+process even after the resident closed that window.
+
+Fixed in two layers. The backend now owns **exactly one** external player under a
+lock: the same url within 8 s returns `ok/reused` without spawning, a *different*
+channel **terminates** the previous player instead of adding one, `force` is
+reserved for a deliberate press, and a new `/api/external_player_stop` closes only
+the process we spawned. The page routes all four sites through one `vlcHandoff()`
+funnel that carries the shared once-per-channel guard and, on success, **destroys
+hls.js, clears both watchdogs and detaches `onended`/`onerror`** so no further
+trigger can fire from a stream VLC already owns; the guard is cleared on a fresh
+user-initiated play (the same lifetime H8's `endRetried` has); and VLC is closed
+when the internal player is committed or the resident leaves the player screen,
+which also ends the case where a handed-off channel kept playing behind the next
+one.
+
+Verified: **27/27** backend assertions counting *real* `Popen` calls — including
+that `udp://224.3.0.2:10002` and `udp://@224.3.0.2:10002` dedupe to the same
+player (the sourceless-group rewrite runs before the comparison, which is
+load-bearing) — and the page test now reports **1 window total**, the 5-trigger
+cascade adding exactly one, with two stop calls proving the page closes what it no
+longer needs.
+
+### P2 — HD dropouts: what our code was doing to them
+
+The weak-cable diagnosis is plausible and is not overruled. Two things in our own
+code made a dropout worse than the cable did.
+
+**Killing the join.** A multicast session that had already delivered media was
+killed after `STALL_SECS_MC = 25` s of silence — and killing ffmpeg **drops the
+IGMP membership**, which on this head-end makes the group cold again, so recovery
+costs another ~45-60 s. A transient glitch became a permanent outage, caused by
+the watchdog meant to report it. `_restart()` also left `first_media` set, so the
+rejoin took the 20 s socket timeout and short leash of an *already-warm* source:
+three fast failures and a dead channel. Now `MC_RESUME_GRACE = 60` holds the join,
+a rejoin is treated as the fresh join it is, and the page still reacts at 15 s with
+its own stall watchdog so the resident gets an immediate message and options.
+
+**The invisible socket cap.** ffmpeg asks for an 8 MB UDP receive buffer and the OS
+silently grants what it likes — on Windows the ceiling is system-wide (AFD /
+`MaxUserUdpBuff`). An HD feed overruns a small socket and drops packets while a
+lower-bitrate news channel on the *same* cable plays fine. That is precisely "news
+is good, HD drops out", and it is **not** the cable. The warning was sitting unread
+in the log tail; `RCVBUF_RE` now parses it, `/api/streams` exposes it, and the
+failure text names it on both the pre-media and the stopped-mid-watch branches.
+
+Verified **21/21**, including end to end against a real ffmpeg run: the cap was
+captured as `asked 8388608, granted 425984` and the resident-visible error says so.
+
+### P3 — a dead channel took 80.24 s to admit it (now ~24 s)
+
+Measured, not estimated. `-timeout 20000000` kills ffmpeg after 20 s on a silent
+group, the restart ladder ran twice more, and each attempt paid the same 20 s:
+**80.24 s** for `udp://224.3.0.3:10003`. Two consequences beyond the delay —
+`MC_FIRST_GRACE = 75` on the *alive* branch was **unreachable dead code** for a
+silent group, because ffmpeg always died at 20 s first; and every `start()` re-ran
+the 3-group probe, so one channel produced **three probe passes** of socket reads
+competing with the very feed being received (which is also P2).
+
+The restart ladder is now gated on having **delivered media** — it exists for a
+source that stopped mid-watch, not one that never started. The first join on a
+machine that *does* receive multicast is held for the warm-up instead of being
+killed and re-joined, so there is no gap to miss when the group goes warm; a
+machine where nothing has ever flowed keeps the short fuse rather than being told
+a 75 s lie (`MULTICAST["ever"]`, set by the probe **and** by media actually
+arriving, since the list-load probe only visits three groups). The probe runs once,
+and the death note is written **once** instead of on every 5 s maintenance tick —
+minutes of identical lines were captured during the measurement.
+
+Verified: **21.5-24.6 s** (was 80.24 s), `restarts = 0` (was 2), one probe pass
+(was three), one death note. A working source still starts in **0.25-1.0 s** with
+its first segment at 0.25 s, so the remux pipeline was never the bottleneck and was
+left alone.
+
+### P4 — a recorded failure was cached forever
+
+`ensure()` replaced a session only when `s.error is None`, so once a source had
+recorded **any** error the engine returned that same dead session for the rest of
+the process: every later request answered the identical HTTP 500 and the only way
+back was restarting the app. On this head-end that is the common case — a channel
+selected during the cold-group warm-up records `no-data`, an HD feed that glitches
+once records a stall, and both stayed dead afterwards even once the group was
+flowing. It also feeds P1: a channel that can only ever answer 500 drives the
+page's error ladder on every attempt.
+
+`error` is now a property that stamps `error_at` on the first recorded failure (a
+property because `error` is assigned from five places, and a rule that misses one
+silently keeps that failure cached), a dead errored session is replaced after
+`ERROR_RETRY_SECS = 20` — published in `/api/config` so tests follow the shipped
+value — and the retry purges the session dir so `append_list` cannot splice it onto
+the failed attempt. Verified **11/11**: after the window the same source answers
+**200 in 0.3 s** with a real playlist and a real 2,487,804-byte segment, while an
+immediate repeat still returns the same cached failure in 0.0 s so a page polling a
+dead group cannot respawn ffmpeg in a tight loop.
+
+### P5 — a stale playlist from a previous run was served as fresh
+
+`playlist_for()` stops waiting the moment `index.m3u8` **exists**, and a session dir
+outlives the process that wrote it. After any restart, the first request for a
+previously watched channel was served the *previous run's* playlist without waiting
+for ffmpeg at all. Measured: dir `155d10c94a1de5fb` held a playlist with mtime
+**17:17:24** while the serving process started at **17:24:32** — 478 s stale — and
+answered in **0.02 s**. hls.js then requests segments `delete_segments` removed long
+ago, 404s, and the page walks its error ladder: one more way a VLC window appeared
+"for no reason", and one more way a working channel looked broken. `PROCESS_START`
+now purges an inherited dir, leaving the in-process live-restart continuity and the
+reaper's deliberately-kept VOD sessions untouched.
+
+### Two defects in this round's own work, caught only by running it
+
+The `shutil.rmtree` added for P4 raised `NameError: name 'shutil' is not defined`
+at runtime, because `shutil` was imported *locally* inside the self-heal helper
+only — `py_compile` cannot see that and neither can reading the diff. P5 surfaced
+only because a latency measurement came back **too fast to be true** (0.02 s). Both
+would have shipped. `pyflakes` now reports **0 undefined names** across
+`iptv_backend.py`. Same lesson as the retracted H7 sub-claim: an unmeasured number
+is a guess. Also recorded for the next round — starting the mock server without
+ffmpeg on PATH silently generates no media, so every playback test then 404s
+against an empty `tools/mock_media/` while still passing its assertions.
+
+### Verification for round 46
+
+| check | result |
+| --- | --- |
+| `test_p1_vlc_dedupe.py` | **27 PASS / 0 FAIL** |
+| `test_p1_vlc_spawn.js` | **1 VLC window** (was 4), ERRORS (0) |
+| `test_p2_hd_dropout.py` | **21 PASS / 0 FAIL** |
+| `test_p3_start_latency.py` | **7 PASS / 0 FAIL** — 24.6 s, was 80.24 s |
+| `test_p4_stale_error.py` | **11 PASS / 0 FAIL** |
+| `test_ws.py` | **58 PASS / 0 FAIL** |
+| `test_h7_eof.py` | **PASS**, `restarts = 2` — the mid-watch ladder survives |
+| `test_picker.js` / `test_h8_ended.js` / `test_ad.js` | all pass |
+| `smoke.js` (180 s, real ffmpeg) | **ERRORS (0)** |
+| `py_compile` / `node --check` / `bash -n` / `pyflakes` | clean, 0 undefined names |
+
+`test_h7_eof.py` still reporting `restarts = 2` is the load-bearing regression
+guard for P3: the ladder was narrowed to sources that **delivered media**, and a
+finite source that plays then ends is exactly that — so the mid-watch restart a
+weak cable depends on was not traded away for the faster failure.
+
+**Deliberately not done:** background pre-warming of multicast groups. Once the
+head-end starts transmitting, every warmed group is real bandwidth on the cable the
+resident already suspects, and with no multicast route in this sandbox it could not
+be measured. An unmeasured change to the thing most likely to cause HD dropouts is
+the one change this round should not make. The 45-60 s cold-group warm-up itself is
+a property of the head-end and switch, not of this code; what changed is that we no
+longer pay it three times over and no longer step out of the group while it warms.
+The MStar middleware the original APK relied on (`streamMediaIp/Port =
+127.0.0.1:8261`) is still absent on Windows, so channels whose only source was that
+box-side local streamer remain unplayable here — the round-36 finding, unchanged.
+
+## Downloads (round 46 — SUPERSEDED, links dead)
+
+`PARDIK-IPTV-PORTABLE-2.7.2.06-91ca427.zip` and `PARDIK-SOURCE-91ca427.zip` were
+trashed on Drive when round 47 rebuilt both. The round-46 write-up above still
+describes P1-P5, all of which remain in the build and were re-verified inside the
+new portable bundle's own `app/iptv_backend.py`, not assumed from the build script.
+
+---
+
+
+## Round 47 — making the app lighter, given the base is a hotel platform
+
+The question was what could be done to lighten the program, given that the code
+base is hotel-oriented and has nothing to do with the residential deployment in
+use. "Lighter" turned out to mean two different things with two completely
+different answers, so both were measured separately instead of being conflated.
+
+### The honest size census first, because it kills the obvious plan
+
+The portable bundle is 953 entries, **221.4 MB uncompressed / 99.5 MB stored**:
+
+| component | MB | files |
+| --- | --- | --- |
+| `tools/vlc` | **121.26** | 339 |
+| `tools/ffmpeg.exe` | **64.65** | 1 |
+| `runtime/python` | 22.12 | 44 |
+| `app_assets/img` | 12.07 | 491 |
+| `app/web` | 0.91 | 8 |
+| `app` (the backend) | 0.23 | 2 |
+
+**84% of the bundle is two third-party binaries. All of the app's own code is
+1.14 MB — 0.5%.** So the plan the question implies, "delete the hotel code", is
+worth about one megabyte of two hundred and twenty-one. That had to be stated
+before anything else, because it is the difference between a real answer and a
+satisfying one.
+
+A trap worth recording: `APP_MODE` (`iptv_backend.py:88`) looks like a feature
+switch but is **purely textual**. It is read in nine places, all of them branding,
+log lines and the `/api/config` payload, and `app.js` never reads it at all.
+`residential` was therefore a re-brand, not a slimming — switching mode removed
+nothing. The reduction had to be built, not configured.
+
+### L1 — a residential gate on the head-end traffic
+
+What a boot actually cost, measured before changing anything
+(`tools/smoke/test_slim_boot.js`, real page against the mock head-end, one
+channel played):
+
+| | before | after |
+| --- | --- | --- |
+| head-end calls | 14 | **6** |
+| of which hotel-only | **11 (79%)** | **0 (0%)** |
+| head-end time | 226 ms | **53 ms** |
+| hotel share of that time | **184 ms (81%)** | 0 ms |
+| home-menu tiles | 8 | **5** |
+
+The eleven were `adv_image` **five separate times** (the lobby carousel is fetched
+once per surface that wants it), `bg_musics` twice, `weather_days`,
+`homepage_icon`, `welcome_word` and `adv_video_em`. None of it is visible to a
+resident: it paints lobby decoration, background music and a weather strip.
+
+Implemented as one choke point rather than fourteen edits — `HOTEL_ONLY` plus a
+guard at the top of `apiGet()`. In residential mode those endpoints are answered
+locally with the same empty shape each caller already tolerates, so the request
+never leaves the machine and the caller's own fallback (the built-in mipmap, the
+branding welcome text) is what shows. **No caller needed changing**, because every
+one of them already handled an empty answer: a head-end may legitimately have no
+adverts configured. In `hotel` mode nothing is gated.
+
+The tiles went through a second choke point, `residentialMenu()` inside
+`renderMainMenu()`, because there are two menu builders (`addDefaultMenu()` and
+the server-driven `addMenuItemData()` switch) and filtering where the array is
+consumed covers both while keeping the index `onMainMenuItem(i)` reads consistent
+with what is on screen. This needed `MainMenu()` to keep its tile kind, which it
+previously used only to derive the mipmap filenames.
+
+**Method note, because the measurement caught an error code review did not:** the
+first run of the filter left **6** tiles, not 4. `HOTEL_TILES` contained
+`"hotelService"`, which is the tile's `appName`; the `mip` value — the field
+actually stored — is `"service"`. Reading the code had looked unambiguous. Only
+counting the tiles on the screen showed it.
+
+### L2 — the gate exposed a real freeze: `initMainWeather()` recursed forever
+
+With the gate in place the app stopped reaching the home screen at all. A watchdog
+harness settled it: the event loop was not blocked synchronously (there is not one
+`while`, `do` or `for(;;)` in the whole of `app.js`) — the timers had simply
+**stopped firing**, which is the signature of an unbounded *async* recursion
+monopolising the microtask queue.
+
+```js
+if (!d) {                                   // S.weatherToday never filled
+  box.hidden = true;
+  if (st.showWeather !== false) getWeatherWelcome().then(() => initMainWeather());
+  return;
+}
+```
+
+`getWeatherWelcome()` returns early whenever the answer carries no data, so
+`S.weatherToday` stays empty, so `initMainWeather()` calls it again, forever, with
+nothing to stop it and no delay between turns.
+
+This is **not** an artefact of the gate — it is a defect that was already there and
+had been pacing itself into invisibility. Against a real head-end every turn cost
+one HTTP round-trip, so the loop spun at roughly **40 requests a second,
+indefinitely**, while still yielding to the macrotask queue often enough that the
+page worked. That is why it survived four rounds of review: it never looked broken,
+it just never stopped asking. Answered instantly, the same loop became a pure
+microtask spin that starved every timer in the page — the EPG poll, the connection
+poll, the UI stall watchdog — and the app looked dead.
+
+Fixed by fetching **once** per entry to main (`S.weatherTried`, cleared in
+`enterMain()` so a weather push that does arrive later still paints), and by only
+re-entering when data actually appeared. Same class as P4: a retry with no
+termination condition.
+
+The other seven self-recursive functions were audited for the same shape. All are
+safe: `mainBgMusic`, `loadBgMusic`, `mainBgVideo` and `mainPpt` return on an empty
+list, `mainLiveBackground` retries only from `onerror` and is bounded to three, and
+the rest are event-driven. `initMainWeather()` was the only unbounded one.
+
+### The parity suite became mode-aware, not quieter
+
+`smoke.js` went red with ten errors, and every one was a hotel surface the gate
+deliberately removes: the boot advert video, the welcome slideshow, the manager
+signature, welcome background music, four weather assertions, the `indexArea 1`
+banner and the pre-roll advert on channel entry.
+
+The wrong fix would have been deleting the assertions. They became `hotelErr()`,
+which pushes to `errors` in hotel mode and to a reported `skips` list otherwise,
+and the run now prints a `SKIPPED in residential mode (10)` block naming each one
+and saying how to assert it. Coverage is unchanged in hotel mode, and the
+residential skips are visible rather than silent.
+
+### Verification — both modes, because "hotel is untouched" needs its own evidence
+
+| run | result |
+| --- | --- |
+| `test_slim_boot.js` (new) | **ALL PASS** — reaches `scr-home`, 0 hotel calls, 0 hotel tiles, playback endpoints still called |
+| `smoke.js`, residential | **ERRORS (0)**, 10 skips reported |
+| `smoke.js`, `IPTV_MODE=hotel` | **ERRORS (0)**, **no skips** — all ten hotel assertions ran and passed; `boot screen = scr-bootvideo` is back |
+| `test_ws.py` | **58 / 0** |
+| `test_p1_vlc_dedupe.py` | **27 / 0** |
+| `test_p2_hd_dropout.py` | **21 / 0** |
+| `test_p3_start_latency.py` | **7 / 0** |
+| `test_p4_stale_error.py` | **11 / 0** |
+| `test_h7_eof.py` | **PASS**, `restarts = 2` (the P3 guard) |
+| `test_h8_ended.js` | **PASS**, no console errors |
+| `test_ad.js` | exit 0; its call census is exactly the six playback endpoints |
+| `test_picker.js` | **ALL ROUND-39 TESTS PASS** |
+| `py_compile` / `node --check` / `bash -n` / `pyflakes` | clean (the one `clen` warning at `iptv_backend.py:4890` predates this round) |
+
+Boot wall-clock was **not** compared between runs and is not claimed: the two runs
+advanced the welcome screen differently (a key in the first, the language click the
+screen actually waits for in the second), so the numbers measure different things.
+The welcome screen waiting for the guest is by design — the exit is a click on
+`tv_chinese`/`tv_english`, and only `skipWelcomePage` walks straight through.
+
+### What the size options actually are, measured
+
+**Tier A — done, zero bytes.** L1 and L2 above. This is the runtime weight: fewer
+requests on the cable at boot, four fewer tiles to render and navigate, no
+unbounded retry loop, and no pre-roll advert between pressing a channel and
+watching it. It does not make the download smaller and it was never going to.
+
+**Tier B — about 30 MB of 221 (13.5%), low risk, deliberately not applied.** Of
+VLC's 113.65 MB of plugins, the ones a broadcast IPTV client cannot reach: the
+**encoders** (`x264`, `x26410b`, `x265`, `vpx`, `aom` — 11.3 MB; this app only ever
+decodes), screensavers and visualisations (`goom`, `projectm`, `glspectrum`,
+`spatialaudio`), video filters (`sharpen`, `sepia`, `posterize`, `motionblur`,
+`hqdn3d`, `antiflicker`, `scene`, `erase`, `logo`, `marq`, `subsdelay`,
+`remoteosd`), disc and archive access (`dvdnav`, `dvdread`, `libbluray` + its two
+jars, `dcp`, `folder`, `zip`, `rar`, `7zip`), and services (`upnp`, `podcast`,
+`sap`, `vnc`, `srt`, `gnutls`, `taglib`). Two cautions so nobody repeats them:
+**`libwasapi` and `libaccess_wasapi` are the Windows audio output and must stay** —
+a name-based filter matching `wav` catches them; and `libass`, `freetype`,
+`adaptive` and `mkv` should stay for VOD subtitles, HLS played inside VLC and
+Matroska. This prune **cannot be functionally verified in this sandbox** (the
+binaries are Windows PE and cannot execute here), so it is not applied to the
+shipped bundle; it needs one MPEG-2/AC3 channel played on the field box first.
+
+**Tier C — 121 MB of 221 (55%), the real lever, and already supported by the
+code.** `find_vlc()` does not require the bundled copy: it searches
+`%ProgramFiles%\VideoLAN\VLC\vlc.exe`, `%ProgramFiles(x86)%`, `%LOCALAPPDATA%` and
+the portable tree, and there is a pinned self-heal download
+(`VLC_PINNED = get.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.zip`,
+`IPTV_VLC_FETCH` defaulting to **on**, `_vlc_fetch_loop()`) that unpacks into
+`FF_DIR/vlc` when no VLC is found. A bundle without `tools/vlc` therefore still
+plays on any box with VLC installed, and fetches the pinned 3.0.21 on any box
+without one — which also matches the field's VLC 3.0. Only the packaging would
+change, not the app. **Say the word and the slim variant gets built.**
+
+**Rejected.** Stripping the Python runtime (22.12 MB, of which `python312.dll` 6.92
+and `python312.zip` 3.50 are not removable, and `libcrypto-3` / `libssl-3` /
+`sqlite3` are load-bearing for the settings store and any https head-end) for a few
+megabytes against the risk of a runtime that fails on the field box; and dropping
+`ffmpeg.exe` (64.65 MB), which is the transcode path itself.
+
+### Not done here, and why
+
+The four hotel tiles are hidden from the menu, but their screens, handlers and the
+~22 hotel-only `get_*` endpoints behind them are **still in the code**. Deleting
+them would save roughly 1 MB of a 221 MB bundle while making the hotel build
+impossible and the diff unreviewable, so the gate was chosen over the excision: the
+traffic and the menu are the parts the resident actually pays for, and both are now
+zero. If a hotel-free fork is ever wanted, `HOTEL_ONLY` and `HOTEL_TILES` are the
+complete inventory of what to cut.
+
+## Round 47, second part — the slim bundle: Tier C, built
+
+The size analysis above ended with three tiers and only Tier A applied. The big one
+was asked for, so it is built: **`MODE=slim`** is the portable staging path with one
+line removed, `cp -r vendor/vlc`.
+
+| | portable | **slim** |
+| --- | --- | --- |
+| download | 99,720,775 B | **45,804,125 B (-54%)** |
+| entries | 953 | **583** (-370, all of them VLC) |
+| `runtime/python` | shipped | **shipped** |
+| `tools/ffmpeg.exe` | shipped | **shipped** |
+| `tools/vlc` (121.26 MB unpacked) | shipped | **not shipped** |
+
+Keeping python and ffmpeg is the whole difference from `MODE=lite`, which shipped
+**no runtime at all** on the assumption an earlier portable folder or the updater's
+`%LOCALAPPDATA%` copy was already on the machine — and failed in the field for
+exactly that reason. A slim bundle boots on a clean Windows install.
+
+### Why dropping only VLC is defensible
+
+The app never required a *bundled* VLC. `find_vlc()` searches `IPTV_VLC`, the
+self-heal directory `tools\vlc` (and its subfolders, where an unpacked
+`vlc-3.0.21/` lands), every reuse root, and then `%ProgramFiles%\VideoLAN\VLC\vlc.exe`,
+`%ProgramFiles(x86)%` and `%LOCALAPPDATA%`. And `ensure_vlc()` was already a complete
+self-heal: list `get.videolan.org/vlc/last/win64/`, fall back to the pinned
+**3.0.21** (the field's own VLC line), stream to a temp zip, extract, walk for
+`vlc.exe`, then **verify its own work** with `find_vlc()` before reporting done. No
+installer, no administrator rights.
+
+`launch.ps1` was read rather than assumed: its only reference to the bundled VLC is
+an `Unblock-File` loop guarded by `if ($f -and (Test-Path $f))`, so a missing
+`tools\vlc\vlc.exe` is skipped, not fatal.
+
+### The one real gap this exposed, and its fix
+
+The self-heal was reachable **only from a button**. `ensure_vlc()` had exactly one
+caller — the `POST /api/vlc/ensure` route behind the decode-failure panel's install
+button — while every automatic hand-off in the page is gated on
+`config.vlc_installed` (`app.js:2438`, `:2645`). So on a slim build with no installed
+VLC, a channel MSE cannot decode showed an error panel and waited for the resident to
+diagnose it, and `play_with_vlc()` answered a bare `not_installed` without starting
+anything.
+
+Being asked to hand a stream to VLC **is** the consent to go and get one, so
+`play_with_vlc()` now starts `ensure_vlc("external player asked")` on that path and
+returns its state alongside `not_installed` — gated on `and url`, because an empty url
+must not trigger a 121 MB download. The existing `ok`/`installed`/`reason` contract is
+unchanged; `test_p1_vlc_dedupe.py` still asserts it, now with `ensure_vlc()` **spied**
+so a unit test can never start a real download, plus two new checks. **29 / 0** (was 27).
+
+### Read this before choosing the slim bundle
+
+`README-SLIM-FA.md` ships inside it, and the `PORTABLE.bat` banner was rewritten
+because the shared one promises "FFmpeg and VLC are ALL bundled inside — nothing
+downloads, nothing installs, **no internet is needed at any point**", which for this
+flavour is false twice over. A first attempt used a line-wise `sed`, replaced the
+middle line, and left the sentence still claiming no internet is needed — precisely
+the promise a slim build must not make. The whole three-line sentence is rewritten
+now, and the script **warns** if the anchor text ever drifts instead of silently
+shipping a stale banner.
+
+**The honest caveat:** if the LAN has no internet *and* the box has no installed VLC,
+there is no VLC fallback. That is not theoretical — `launch.ps1` records a field proof
+from 2026-11-23 in which **the bundled VLC played the live channel while python/ffmpeg
+received 0 bytes**, because Windows had granted VLC a firewall allowance it never
+granted our executables. On a machine where the multicast firewall rules were never
+registered (UAC declined), VLC may be the only path that works.
+
+So: **slim** where VLC is already installed or the LAN has internet — 54% smaller, no
+capability lost. **Portable** where neither is true.
+
+### Verification of the slim bundle
+
+Built, then extracted and run from its own tree rather than trusted from the build log:
+
+| check | result |
+| --- | --- |
+| `unzip -t` | OK |
+| `tools/vlc` entries / any `vlc.exe` | **0 / 0** |
+| `runtime/python/python.exe`, `tools/ffmpeg.exe` | both present |
+| `slim.flag`, `portable.flag`, `mode.txt` | `slim`, `portable`, `slim` |
+| `SHA256SUMS.txt` mentions vlc | **0 lines** |
+| `build_info.json` | `{"commit": "90ac7eb", "date": "20261202-2158"}` |
+| L1/L2 markers in the bundle's own `app/web/app.js` | 8 |
+| `ensure_vlc("external player asked")` in the bundle's own `iptv_backend.py` | 1 |
+| **its own backend**, run from the extracted tree | `vlc_installed=false`, `vlc_fetch.enabled=true`, `/api/vlc/status` answers, `mode=residential`, page serves with `HOTEL_ONLY` |
+| `test_p1_vlc_dedupe.py` | **29 / 0** |
+
+`ffmpeg` reported **false** in that run, and that is a sandbox artefact rather than a
+slim defect: `find_ffmpeg()` proves a candidate by running `-version`, and the bundled
+`tools/ffmpeg.exe` is a Windows PE that cannot execute on Linux. It is the same file
+the portable bundle ships.
+
+Tier B (the ~30 MB VLC **plugin** prune) is still unapplied, for the reason given
+above: those binaries cannot be functionally tested here, and a name-based filter that
+looked safe caught `libwasapi` — the Windows audio output. In a slim bundle the
+question is moot anyway; it only matters for the portable one.
+
+### Housekeeping this round cost two catches
+
+The sandbox was re-cloned mid-round (HEAD reset to the base commit with one tracked
+file). Recovery was `git fetch` + `git reset --mixed` back to `4fab8be`, then the 18
+tracked deletions restored with `git checkout -- $(git ls-files -d)` — **not**
+`git checkout -- .`, which would have discarded the round's uncommitted edits. That
+surfaced a quieter gap: `tools/fetch_portable_deps.sh` only ever provides
+`vendor/ffmpeg.exe`, so the Linux `vendor/ffmpeg` the whole media-dependent suite runs
+on had been placed by hand earlier and the reset removed it; it is now re-fetched from
+the sha256-verified `imageio_ffmpeg` manylinux wheel (ffmpeg 4.2.2, the same version
+the Windows build carries).
+
+`.gitignore` also had `!dist/*.zip` with re-ignore rules for only the portable and
+source outputs, so the new slim zip appeared untracked and a `git add -A` would have
+committed 45.8 MB. `dist/PARDIK-IPTV-SLIM-*.zip` is added.
+
+## Downloads (round 47 — SUPERSEDED, links dead)
+
+| File | Bytes | sha256 |
+| --- | --- | --- |
+| `PARDIK-IPTV-PORTABLE-2.7.2.06-4861b88.zip` | 99,720,775 | `3f58e32b8cc23a72…` |
+| `PARDIK-IPTV-SLIM-2.7.2.06-90ac7eb.zip` | 45,804,125 | `97ddde81e33fc398…` |
+| `PARDIK-SOURCE-4861b88.zip` | 12,648,291 | `94bf7db89757ab2f…` |
+
+All three were trashed on Drive when round 48 rebuilt them at a single commit. The
+round-47 write-up above still describes L1 (the residential gate), L2 (the
+`initMainWeather()` freeze) and the slim build, all of which remain in the build.
+Full checksums for these and every earlier bundle are in the git history of
+`dist/MANIFEST.json`.
+
+
