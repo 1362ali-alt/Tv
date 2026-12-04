@@ -55,6 +55,11 @@ if [ "$MODE" = "source" ]; then
     # head-end is included too, since the tests need it. node_modules is not
     # (it is regenerable from package.json and would dwarf the source).
     cp analysis/DEFECTS_R39.md "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
+    # Round 48: the release body hit GitHub's 125,000-character cap, so the 28
+    # Persian field-night narratives for builds 93b17e5..2f13813 moved out of the
+    # release page into this archive. They are part of the review record, so the
+    # source bundle ships them; the release page points here.
+    cp analysis/RELEASE_NOTES_ARCHIVE.md "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
     cp tools/mock_iptv_server.py tools/mock_img.png \
        tools/extract_headend.py "$STAGE/PARDIK-SOURCE/" 2>/dev/null || true
     mkdir -p "$STAGE/PARDIK-SOURCE/smoke"
