@@ -207,6 +207,15 @@ async function main() {
     process.exit(1);
   }
   console.log("\nERRORS (0) - at most one VLC hand-off per channel");
+  // M3 (round 48): the SUCCESS path used to fall out of main() without exiting.
+  // The failure branch above calls process.exit(1), but a green run left jsdom's
+  // window and its timers alive, so node never returned: every caller had to
+  // wrap this in `timeout`, and `timeout` reports 124 for a run that actually
+  // PASSED - so a green result was indistinguishable from a hang by exit code
+  // alone. The other harnesses in this directory all exit explicitly
+  // (test_h8_ended.js, test_slim_boot.js, test_picker.js); this one was the
+  // outlier. Test-only change, no effect on the app or on playback.
+  process.exit(0);
 }
 
 main().catch(e => { console.log("FATAL", e && e.stack || e); process.exit(2); });

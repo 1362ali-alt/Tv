@@ -2365,6 +2365,81 @@ def rtsp_timeout_opt():
     return RTSP_TIMEOUT_OPT
 
 
+_HTTP_RECONNECT = None
+
+
+def http_reconnect_opts():
+    """M2 (round 48): the recovery options the APK's own player asks for.
+
+    IjkVideoView.createPlayer() (extracted 2.7.2.06 source, lines 633-680) sets
+    reconnect=1, reconnect_at_eof=1 and reconnect_delay_amx=2 [sic - the typo is
+    in the APK] on the FORMAT category, which is exactly ffmpeg's http protocol
+    -reconnect / -reconnect_at_eof / -reconnect_delay_max. The port passed none
+    of them, so an http-served live .ts had no recovery at all when the head-end
+    dropped the connection mid-stream: the session simply ended. That path is
+    real, not theoretical - /stream/play only diverts an http source to the
+    proxy when it is NOT a .ts, so GetLiveTV's own httpUrl reaches
+    StreamSession and ffmpeg.
+
+    Adopted: -reconnect, -reconnect_streamed, -reconnect_delay_max 2.
+
+      * -reconnect is documented by ffmpeg as "auto reconnect after disconnect
+        BEFORE EOF", so a finite source still ends cleanly and the H7/H8
+        semantics (#EXT-X-ENDLIST on a clean exit, the named "source ended"
+        failure, the bounded same-source replay) are untouched. Both tests play
+        finite .ts assets over http, which is why this was read off the binary's
+        own help text rather than assumed from the option name.
+      * -reconnect_streamed is what makes the option apply to a LIVE feed at
+        all: without it, reconnect covers only seekable streams and a streamed
+        .ts is not seekable - so it would have done nothing for precisely the
+        case that motivated it.
+      * -reconnect_delay_max is "max delay in seconds after which to GIVE UP",
+        not a retry count, so 2 bounds the window: a dead head-end still fails
+        fast and the watchdog still names it, instead of reconnecting forever.
+
+    Deliberately NOT adopted: -reconnect_at_eof. The APK sets it, but in this
+    port EOF is a MEANINGFUL state - H7 finalises the playlist on a clean exit
+    and H8 tells the resident "the stream reached end-of-file (the head-end
+    stopped sending this channel)". Reconnecting at EOF would make a finished
+    source never finish, which is a playback bug rather than an improvement. The
+    APK could afford it because ijkplayer drives live TV only; this pipeline also
+    serves finite recordings and VOD.
+
+    The names are verified against the binary for the same reason
+    rtsp_timeout_opt() verifies -stimeout vs -timeout: an option ffmpeg does not
+    know makes it refuse to start at all, so a guessed name would turn one
+    reliability fix into an outage for every http channel."""
+    global _HTTP_RECONNECT
+    if _HTTP_RECONNECT is None:
+        _HTTP_RECONNECT = []
+        ff = FFMPEG or None
+        if not ff:
+            try:
+                ff = find_ffmpeg()
+            except Exception:
+                ff = None
+        if ff:
+            try:
+                out = subprocess.run(
+                    [ff, "-hide_banner", "-h", "full"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                ).stdout.decode("utf-8", "replace")
+                opts = []
+                # only names this binary actually documents are ever passed
+                if re.search(r"^\s+-reconnect\s", out, re.M):
+                    opts += ["-reconnect", "1"]
+                if re.search(r"^\s+-reconnect_streamed\s", out, re.M):
+                    opts += ["-reconnect_streamed", "1"]
+                if re.search(r"^\s+-reconnect_delay_max\s", out, re.M):
+                    opts += ["-reconnect_delay_max", "2"]
+                _HTTP_RECONNECT = opts
+            except Exception:
+                _HTTP_RECONNECT = []
+    return list(_HTTP_RECONNECT)
+
+
 _X264 = {"has": None}
 
 
@@ -3398,6 +3473,13 @@ class StreamSession(object):
                      "-fifo_size", "1000000",
                      "-overrun_nonfatal", "1",
                      "-timeout", str(self.socket_timeout_us())]
+        if re.match(r"https?://", self.source or "", re.I):
+            # M2 (round 48): http-protocol options must only reach an http
+            # input. On a udp/rtsp/file source ffmpeg rejects the unknown
+            # option and refuses to start, which is how a reliability fix
+            # becomes an outage - so the gate is the URL scheme, not the
+            # caller's idea of the protocol.
+            args += http_reconnect_opts()
         # IRIB and satellite feeds carry MP2/AC3 audio and sometimes MPEG-2
         # video; Edge's MSE plays none of those from a copied TS. Video is
         # usually H.264 and stays copied (transcoding it would need a GPU

@@ -44,14 +44,17 @@ function lift(name) {
 
 const LIFTED = ["beanSources", "classify", "pickSourceAll", "pickSource",
   /* F5: the VOD bean field mapping and the name/language helper it needs */
-  "nm", "vodName", "vodPoster", "vodSynopsis", "vodRuntime", "vodPrice"].map(lift);
+  "nm", "vodName", "vodPoster", "vodSynopsis", "vodRuntime", "vodPrice",
+  /* M1 (round 48): the per-group multicast verdict pickSourceAll() now reads */
+  "mcKey", "mcGroupState"].map(lift);
 /* eslint-disable no-new-func */
 const S0 = { lang: "fa", config: { ffmpeg: true,
   settings: { server_ip: "10.21.0.10", rtsp_port: 554, select_language_flag: 1 } },
   serverSettings: { symbol: "$" }, settings: { symbol: "$" } };
 const mod = new Function("S", LIFTED.join("\n\n") +
   "\nreturn { beanSources, classify, pickSourceAll, pickSource, nm," +
-  " vodName, vodPoster, vodSynopsis, vodRuntime, vodPrice };")(S0);
+  " vodName, vodPoster, vodSynopsis, vodRuntime, vodPrice," +
+  " mcKey, mcGroupState };")(S0);
 
 const MC = { name: "IRIB TV3", number: 3, url: "udp://@224.3.0.1:10001",
              hlsUrl: "http://10.21.0.10:8030/iptv2/live/3/index.m3u8",
@@ -89,6 +92,43 @@ const CASES = [
    "index\\.m3u8", "hls"],
   ["A4 fresh=undefined falls back to S.config.server.protocol + S.config.multicast",
    MC, undefined, "index\\.m3u8", "hls"],
+  /* ---------------- M1 (round 48): the verdict is per GROUP ----------------
+     schedule_multicast_probe() joins up to three groups so "this group is dead"
+     can be told apart from "the machine is blind", but only groups[0]'s numbers
+     were copied into mc.bytes - which is what pickSourceAll() read. So the first
+     probed group decided every channel's source order for 600 s. */
+  ["M1 own group DEAD while groups[0] flowed -> head-end HLS leads", MC,
+   { protocol: "mscore", multicast: { bytes: 4000, at: Date.now() / 1000, groups: [
+       { url: "udp://224.3.0.9:10009", bytes: 4000, error: "" },
+       { url: "udp://224.3.0.1:10001", bytes: 0, error: "timed out" } ] } },
+   "index.m3u8", "hls"],
+  ["M1 own group FLOWED while groups[0] was silent -> udp leads", MC,
+   { protocol: "mscore", multicast: { bytes: 0, at: Date.now() / 1000, groups: [
+       { url: "udp://224.3.0.9:10009", bytes: 0, error: "timed out" },
+       { url: "udp://@224.3.0.1:10001", bytes: 5000, error: "" } ] } },
+   "udp://@224.3.0.1", "udp"],
+  ["M1 no entry for this channel + aggregate DEAD -> unchanged (HLS leads)", MC,
+   { protocol: "mscore", multicast: { bytes: 0, at: Date.now() / 1000, groups: [
+       { url: "udp://224.3.0.9:10009", bytes: 0, error: "timed out" } ] } },
+   "index.m3u8", "hls"],
+  ["M1 no entry for this channel + aggregate LIVE -> unchanged (udp leads)", MC,
+   { protocol: "mscore", multicast: { bytes: 4000, at: Date.now() / 1000, groups: [
+       { url: "udp://224.3.0.9:10009", bytes: 4000, error: "" } ] } },
+   "udp://@224.3.0.1", "udp"],
+  ["M1 a STALE own-group death expires with the same 600 s window", MC,
+   { protocol: "mscore", multicast: { bytes: 0, at: Date.now() / 1000 - 700, groups: [
+       { url: "udp://224.3.0.1:10001", bytes: 0, error: "timed out" } ] } },
+   "udp://@224.3.0.1", "udp"],
+  ["M1 raw group url matches the bean's normalised udp://@ form", MC,
+   { protocol: "mscore", multicast: { bytes: 0, at: Date.now() / 1000, groups: [
+       { url: "udp://224.3.0.9:10009", bytes: 0, error: "timed out" },
+       { url: "udp://224.3.0.1:10001", bytes: 5000, error: "" } ] } },
+   "udp://@224.3.0.1", "udp"],
+  ["M1 a dead own group also demotes udp under protocol=rtsp", MC,
+   { protocol: "", multicast: { bytes: 4000, at: Date.now() / 1000, groups: [
+       { url: "udp://224.3.0.9:10009", bytes: 4000, error: "" },
+       { url: "udp://224.3.0.1:10001", bytes: 0, error: "timed out" } ] } },
+   "index.m3u8", "hls"],
 ];
 S.config.server = { protocol: "mscore" };
 S.config.multicast = { bytes: 0, at: Date.now() / 1000 };   // boot-time snapshot: probe found nothing
@@ -210,6 +250,33 @@ for (const [needle, why] of [
 }
 if (src.indexOf("startPlayer(\"vod\", v);\n  };") !== -1)
   bad("the play button still hands the poster bean to startPlayer()");
+
+/* ---------------- M1: the helpers themselves ---------------- */
+for (const [a, b, why] of [
+  ["udp://@224.3.0.1:10001", "udp://224.3.0.1:10001", "the APK's sourceless-group form equals the bean form"],
+  ["RTP://224.3.0.1:10001", "rtp://224.3.0.1:10001", "scheme case is folded"],
+  ["udp://224.3.0.1:10001", "udp://224.3.0.2:10002", null],
+]) {
+  if (why === null) {
+    if (mod.mcKey(a) === mod.mcKey(b)) bad("mcKey() conflates two different groups: " + a + " / " + b);
+    else ok("mcKey() keeps distinct groups distinct (" + a + " != " + b + ")");
+  } else if (mod.mcKey(a) !== mod.mcKey(b)) bad("mcKey() differs for " + a + " vs " + b);
+  else ok("mcKey(): " + why);
+}
+const nowS = Date.now() / 1000;
+const st = mod.mcGroupState({ bytes: 4000, at: nowS, groups: [
+  { url: "udp://224.3.0.9:10009", bytes: 4000 }, { url: "udp://224.3.0.1:10001", bytes: 0 } ] },
+  "udp://@224.3.0.1:10001");
+if (!(st.own === true && st.dead === true && st.live === false))
+  bad("mcGroupState() did not return the OWN group's verdict: " + JSON.stringify(st));
+else ok("mcGroupState(): own=true dead=true, ignoring the aggregate's 4000 bytes");
+const st2 = mod.mcGroupState({ bytes: 0, at: nowS, groups: [] }, "udp://@224.3.0.1:10001");
+if (!(st2.own === false && st2.dead === true))
+  bad("mcGroupState() must fall back to the aggregate when unprobed: " + JSON.stringify(st2));
+else ok("mcGroupState(): unprobed channel falls back to the aggregate (own=false)");
+const st3 = mod.mcGroupState(null, "udp://@224.3.0.1:10001");
+if (st3.live || st3.dead || st3.own) bad("mcGroupState(null) must be inert: " + JSON.stringify(st3));
+else ok("mcGroupState(): no probe at all stays inert (neither live nor dead)");
 
 console.log(fail ? "\n=== " + fail + " FAILURE(S) ===" : "\n=== ALL ROUND-39 TESTS PASS ===");
 process.exit(fail ? 1 : 0);

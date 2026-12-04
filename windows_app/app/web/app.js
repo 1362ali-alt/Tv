@@ -2049,8 +2049,10 @@ function pickSourceAll(item, fresh) {
   const ff = (f.ffmpeg !== undefined) ? !!f.ffmpeg : !!(S.config && S.config.ffmpeg);
   const needsFf = (u) => { const k = classify(u); return k === "rtsp" || k === "udp" || k === "mpegts"; };
   const mc = f.multicast || (S.config && S.config.multicast) || null;
-  const mcLive = !!(mc && mc.bytes > 0);
-  const mcDead = !!(mc && mc.bytes === 0 && (Date.now() / 1000 - (mc.at || 0)) < 600);
+  /* M1 (round 48): the verdict for THIS channel's own group, not for whichever
+     group happened to be probed first. See mcGroupState(). */
+  const mcs = mcGroupState(mc, url);
+  const mcLive = mcs.live, mcDead = mcs.dead;
   const isUdp = url.indexOf("udp") === 0 || url.indexOf("rtp") === 0;
   let order;
   if (proto === "mscore" || proto === "udp") {
@@ -2078,6 +2080,59 @@ function pickSourceAll(item, fresh) {
 
 function pickSource(item, fresh) {
   return pickSourceAll(item, fresh)[0] || ["", ""];
+}
+
+/* ---------------------------------------------------------------------------
+   M1 (round 48) — the multicast verdict has to be per group, not per machine
+
+   schedule_multicast_probe() joins up to three groups (the channel's own plus
+   two neighbours from MC_SEEN) precisely so that "THIS group is dead" can be
+   told apart from "the whole network is blind" — the field capture of
+   2026-11-30 had GEM SPORT 2 HD (224.3.0.29:10029) dead while neighbouring
+   groups flowed. It stores a per-group result in mc.groups[] as
+   {url, bytes, error, mode}, but copies only groups[0]'s numbers up into
+   mc.bytes / mc.error.
+
+   pickSourceAll() then read mc.bytes, so the first probed group decided the
+   source order of EVERY channel in the list, for the whole 600 s freshness
+   window:
+
+     groups[0] flowed  -> mcLive for all, so a channel whose OWN group is dead
+                          still led with udp:// and failed. This is the second
+                          half of round 46's "some channels do not run at all"
+                          (HANDOFF §6 Q#3/Q4), and the P1-P5 work could not
+                          close it because the picker kept re-choosing a source
+                          the probe had already disproved.
+     groups[0] silent  -> mcDead for all, so a channel whose own group works
+                          had udp:// demoted behind hls/http for ten minutes.
+
+   A group is therefore called dead only when ITS OWN probe returned zero
+   bytes, inside the same 600 s window the aggregate rule used. With no
+   per-group entry for this url — a channel that was never probed, or a backend
+   predating the groups field — the aggregate is used exactly as before, so no
+   existing behaviour changes for the unprobed case.
+
+   The comparison normalises, because the two sides are built differently:
+   the probe's urls come from the bean's own `url` (udp://group:port) while a
+   session's source can be the normalised APK form (udp://@group:port), and
+   schedule_multicast_probe() mixes both when it adds MC_SEEN neighbours.
+   Without normalising, the channel that most needs the verdict — the one being
+   replayed from a session — would never find its own entry. */
+function mcKey(u) {
+  const m = /^(udp|rtp):\/\/@?([^:\/?]+):(\d+)/i.exec(String(u || "").trim());
+  return m ? (m[1].toLowerCase() + "://" + m[2] + ":" + m[3]) : String(u || "").trim();
+}
+function mcGroupState(mc, url) {
+  const NONE = { live: false, dead: false, own: false };
+  if (!mc) return NONE;
+  const fresh = (Date.now() / 1000 - (mc.at || 0)) < 600;
+  const k = mcKey(url);
+  const list = Array.isArray(mc.groups) ? mc.groups : [];
+  for (const g of list) {
+    if (!g || mcKey(g.url) !== k) continue;
+    return { live: g.bytes > 0, dead: g.bytes === 0 && fresh, own: true };
+  }
+  return { live: mc.bytes > 0, dead: mc.bytes === 0 && fresh, own: false };
 }
 /* A5 (round 39): pickSourceLegacy() lived here - a second, contradictory copy
    of the same ordering rule with NO callers (and it preferred the synthesized
@@ -2546,8 +2601,16 @@ async function showPlayerError(extra, opts) {
       cf = await (await fetch("/api/config")).json();
       if (cf && cf.multicast) mc = cf.multicast;
     } catch (e) {}
-    lines.push(mc && mc.bytes >= 0
-      ? "multicast probe: " + mc.bytes + " bytes / 3s" +
+    /* M1 (round 48): name THIS channel's own group when the probe has a
+       per-group result for it. mc.bytes is groups[0]'s number, so a resident
+       whose channel was dead while a neighbour flowed used to read
+       "1234 bytes / 3s" on the very panel explaining why nothing played. */
+    const ownGroup = ((mc && mc.groups) || [])
+      .filter(g => g && mcKey(g.url) === mcKey((S.playerCtx || {}).origSrc))[0];
+    const shown = ownGroup || mc;
+    lines.push(shown && shown.bytes >= 0
+      ? "multicast probe: " + shown.bytes + " bytes / 3s" +
+        (ownGroup ? " (گروه همین کانال)" : " (گروه نخست پروب)") +
         (mc.mode ? " (" + mc.mode + ")" : "") +
         (mc.iface ? " iface=" + mc.iface
                   : (mc.tried && mc.tried.length ? " tried " + mc.tried.join("/") : ""))

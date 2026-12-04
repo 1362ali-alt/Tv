@@ -49,4 +49,9 @@ analysis/out/v2_classes_by_pkg.json
 analysis/res_named/
 analysis/ui/
 analysis/apk_full/
+# Round 48: a sandbox-only bin dir holding a `ffmpeg` symlink to vendor/ffmpeg9.
+# The imageio 4.2.2/7.0.2 static builds SIGSEGV on any MPEG-TS demux in this
+# sandbox (see DEFECTS_R39.md §L4), so tools/mock_iptv_server.py's ensure_media()
+# and the E2E harnesses need a working ffmpeg on PATH. Nothing here ships.
+.ffbin/
 *.log

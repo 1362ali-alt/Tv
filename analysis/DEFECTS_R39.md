@@ -1333,3 +1333,267 @@ name-based filter that looked safe caught `libwasapi` — the Windows audio outp
 In a slim bundle the question is moot anyway, since VLC is not shipped. It only
 matters for the portable bundle, and it needs one MPEG-2/AC3 channel played on the
 field box before anyone trusts it.
+
+## L. Round 48 — re-verified against the extracted APK source, size no longer the goal
+
+The instruction for this round reversed the previous one: the size work was to be
+disregarded as an objective ("the hotel parts you removed were negligible"), and
+instead the whole port was to be matched once more against the extracted APK
+source, defects fixed, and anything that genuinely improves it added — **provided
+playback never breaks**. Growing the bundle became explicitly acceptable.
+
+Nothing was reverted. `MODE=slim` stays available and L2 was a real freeze bug;
+only the *goal* changed. Two defects were found and fixed here (M1, M2), plus one
+in the harness itself (M3). All three are in the playback path or guard it.
+
+### L1. M1 — one group's probe result decided every channel's source order
+
+`HANDOFF_REPORT.md` §6 Q#3/Q4 asked why "some channels do not run at all" and
+suspected the dead-group cache. It was right, and the mechanism was worse than a
+stale cache.
+
+`schedule_multicast_probe()` (iptv_backend.py) joins up to three groups: the
+channel's own plus two `MC_SEEN` neighbours. It stores a **per-group** verdict —
+`{url, bytes, error, mode}` for each — in `MULTICAST["groups"]`, and that part was
+correct. But when it published the summary it copied only the *first* group:
+
+```python
+MULTICAST.update(bytes=groups[0]["bytes"], error=groups[0]["error"], groups=groups, ...)
+```
+
+and `pickSourceAll()` in app.js read exactly that summary:
+
+```js
+const mcLive = mc && mc.bytes > 0;
+const mcDead = mc && mc.bytes === 0;
+```
+
+So `groups[0]` — whichever channel happened to be probed first — decided the
+source order for **every** channel, for the whole 600 s freshness window:
+
+* `groups[0]` flowed ⇒ `mcLive` for all ⇒ a channel whose *own* group is dead
+  still led with `udp://`, joined a silent group, and failed. This is the second
+  half of round 46's "some channels do not run at all", the half P1–P5 could not
+  close: those fixes made the failure fast, honest and bounded, but they could not
+  make the *choice* correct, because the choice was made from the wrong number.
+* `groups[0]` was silent ⇒ `mcDead` for all ⇒ a perfectly working channel had
+  `udp://` demoted behind hls/http for ten minutes, paying the head-end ladder for
+  a stream it could have joined directly.
+
+The field evidence in `HANDOFF_REPORT.md` §1 is consistent with this: a dead group
+`GEM SPORT 2 HD = 224.3.0.29:10029` alongside a dual-NIC box where `192.168.100.8`
+sees nothing and `10.21.3.94` flows. On such a box, whichever group is probed
+first sets the verdict for all of them.
+
+**Fix.** Two helpers in app.js, next to `pickSource()`:
+
+* `mcKey(url)` normalises `udp|rtp://@?host:port` (scheme case folded, the
+  optional `@` removed). Normalisation is not cosmetic: the probe collects urls
+  from the raw bean `c["url"]` (`udp://224.3.0.1:10001`) while a replayed session
+  carries the APK's normalised form (`udp://@224.3.0.1:10001`), and
+  `schedule_multicast_probe()` mixes both when it appends `MC_SEEN` neighbours
+  (compared against `self.source` at the neighbours step). Exact string matching
+  would miss precisely the channel that needs a verdict.
+* `mcGroupState(mc, url)` returns `{live, dead, own}`. A group counts as dead only
+  when **its own** probe returned 0 bytes inside the same 600 s window. When the
+  channel's group was never probed, it falls back to the old aggregate exactly as
+  before, so unprobed channels and any backend that predates `groups` are
+  unchanged.
+
+`pickSourceAll()` now reads `const mcs = mcGroupState(mc, url)`, and the
+user-facing diagnosis panel reports the channel's own group, labelled
+«گروه همین کانال» rather than «گروه نخست پروب», so a resident's screenshot can no
+longer show a number that describes a different channel.
+
+Both helpers are declared as `function NAME(` rather than arrow consts, because
+`test_picker.js`'s `lift()` matches only `"\nfunction NAME("`.
+
+### L2. M2 — the APK asks ffmpeg to reconnect; the port asked nothing
+
+Reading the extracted source rather than reasoning from the option names produced
+this one. `IjkVideoView.createPlayer()`
+(`com.dexin.wanchuan.iptv3.widget.live.ijkplayer.IjkVideoView.java`, lines
+633–680 in the 2.7.2.06 extraction) configures the player with:
+
+```java
+setOption(1, "reconnect", 1);
+setOption(1, "reconnect_at_eof", 1);
+setOption(1, "reconnect_delay_amx", 2);   // sic — the typo is in the APK
+setOption(1, "fflags", "fastseek");
+setOption(2, "skip_loop_filter", 48);
+setOption(4, "framedrop", 1);  setOption(4, "soundtouch", 1);
+setOption(4, "max-buffer-size", 1048576);  setOption(4, "enable-accurate-seek", 1);
+setOption(4, "mediacodec*", …);  setOption(4, "opensles", …);
+setOption(4, "overlay-format", 842225234);
+```
+
+Category 1 is FORMAT, which in ffmpeg terms *is* the http protocol layer — so the
+APK's own player asks for `-reconnect`, `-reconnect_at_eof` and
+`-reconnect_delay_max` (its `reconnect_delay_amx` is a typo for `_max`; ffmpeg
+would have ignored the misspelling silently, but the intent is unambiguous). The
+port passed **none** of them. Category 4 (`mediacodec*`, `opensles`,
+`overlay-format`, `framedrop`, `soundtouch`) is Android-specific and has no
+meaning here; category 2's `skip_loop_filter` is a decoder option for a decoder we
+do not run.
+
+The affected path is real, not theoretical. `/stream/play` diverts an http source
+to the proxy only when it is **not** a `.ts`:
+
+```python
+if kind == "http" and not src.lower().endswith(".ts"):
+    return self._proxy_http(src, self.headers.get("Range"))
+```
+
+so `GetLiveTV`'s own `httpUrl` reaches `StreamSession` and ffmpeg — and had no
+recovery at all when the head-end dropped the connection mid-stream.
+
+**Adopted:** `-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2`.
+
+* `-reconnect` is documented by ffmpeg itself as "auto reconnect after disconnect
+  **before EOF**", so a finite source still ends cleanly. This was read off the
+  binary's own `-h full` output rather than assumed from the name, because H7/H8
+  depend on EOF still meaning EOF.
+* `-reconnect_streamed` is what makes the option apply to a live feed at all:
+  without it `-reconnect` covers only *seekable* streams, and a streamed `.ts` is
+  not seekable — so the adopted fix would have done nothing for precisely the case
+  that motivated it. The APK did not need it because ijkplayer sets it internally.
+* `-reconnect_delay_max` is "max delay in seconds **after which to give up**", not
+  a retry count, so 2 bounds the window: a dead head-end still fails fast and the
+  watchdog still names it.
+
+**Deliberately not adopted:** `-reconnect_at_eof`. The APK sets it, but in this
+port EOF is a *meaningful* state — H7 finalises the playlist with
+`#EXT-X-ENDLIST` on a clean exit, and H8 tells the resident
+«جریان این کانال تمام شد؛ سرچشمه دیگر داده نمی‌فرستد». Reconnecting at EOF would
+make a finished source never finish: a recording or VOD item would replay forever
+instead of ending. The APK could afford it because ijkplayer drives live TV only;
+this pipeline also serves finite sources over the same code path. This is recorded
+here so nobody "completes the port" later by adding it.
+
+**The gate matters more than the feature.** An http-protocol option passed to a
+udp/rtsp/file input makes ffmpeg reject the unknown option and refuse to start —
+which would turn one reliability fix into an outage for *every* multicast and RTSP
+channel. So the gate is the URL scheme, not the caller's idea of the protocol:
+
+```python
+if re.match(r"https?://", self.source or "", re.I):
+    args += http_reconnect_opts()
+```
+
+**Version safety.** `http_reconnect_opts()` follows the pattern
+`rtsp_timeout_opt()` already established in this file: ask the binary, cache the
+answer, and pass only names it actually documents. An option ffmpeg does not know
+is not ignored — it prevents startup — so a guessed name would have been an
+outage, not a no-op. Measured across two builds:
+
+| ffmpeg | `rtsp_timeout_opt()` | `http_reconnect_opts()` |
+| --- | --- | --- |
+| 4.2.2-static (the shipped `tools/ffmpeg.exe`) | `-stimeout` | all three |
+| 9.0.2 (`n9.0.2-17-g2a571b6068-20260930`) | `-timeout` | all three |
+
+The names are stable from ffmpeg 4 through 9, so the shipped Windows binary
+accepts them. The 9.0.2 row also exercises the reason `rtsp_timeout_opt()` exists:
+its version string is git-style, which defeats any parse of the major version, yet
+the probe still picks the post-5.x name `-timeout` correctly.
+
+### L3. M3 — the P1 harness could not report success by exit code
+
+`tools/smoke/test_p1_vlc_spawn.js` called `process.exit(1)` on the failure branch
+but fell out of `main()` on the success branch, leaving jsdom's window and timers
+alive. Node never returned, so every caller had to wrap it in `timeout` — and
+`timeout` reports **124 for a run that actually passed**. A green result was
+indistinguishable from a hang by exit code alone; only by reading the log could
+you tell. Every other harness in the directory exits explicitly
+(`test_h8_ended.js:186`, `test_slim_boot.js:195`, `test_picker.js:282`); this one
+was the outlier. Fixed with `process.exit(0)` on the success path: it now
+self-terminates in 57 s with exit 0 and the same assertions
+(`windows added by the 5-trigger cascade: 1`, `ERRORS (0)`). Test-only; no effect
+on the app.
+
+### L4. An environment artifact worth recording, because it looks like a bug
+
+The Linux `vendor/ffmpeg` from imageio-ffmpeg 0.4.9 (4.2.2-static) **segfaults on
+any MPEG-TS demux in this sandbox** — exit 139, with no banner printed. Scope
+measured, not assumed:
+
+| operation | 4.2.2-static | 7.0.2-static | 9.0.2 |
+| --- | --- | --- | --- |
+| `-version` | ok | ok | ok |
+| demux mp4 / mp3 | ok | — | ok |
+| **mux** mpegts | ok | — | ok |
+| **demux** mpegts | **SIGSEGV** | **SIGSEGV** | **ok** |
+
+It crashes on a `.ts` file it created itself one command earlier, so it cannot be
+a defect in this repository. The johnvansickle-style static builds (4.2.2 and
+7.0.2) both fail here; the 9.0.2 build from imageio-ffmpeg 0.8.2 works and writes
+`#EXT-X-ENDLIST` correctly. Sandbox tests therefore run with
+`IPTV_FFMPEG=vendor/ffmpeg9`. **This changes nothing that ships** — the Windows
+bundle still carries `tools/ffmpeg.exe` 4.2.2 (imageio-ffmpeg 0.4.9), and M2's
+options were verified present on that exact version.
+
+The honest cost: end-to-end playback in this sandbox is now exercised by ffmpeg
+9.0.2 while the field runs 4.2.2. The version-sensitive parts of the command line
+(`rtsp_timeout_opt()`, `http_reconnect_opts()`) are probed from the binary at
+runtime and were checked on both, which is why the gap is tolerable — but a
+4.2.2-only behaviour would not be caught here, and cannot be, because 4.2.2 cannot
+demux a `.ts` in this environment at all.
+
+### L5. Verification
+
+Regression run with the round-48 changes in place, backend on :8799 against the
+mock head-end on :8030 (`protocol=mscore`, the field's own protocol):
+
+| test | result |
+| --- | --- |
+| `test_m2_reconnect.py` (new) | **21 PASS / 0 FAIL** |
+| `test_picker.js` (incl. 7 M1 ordering cases + 6 helper assertions) | **48 PASS**, exit 0 |
+| `test_h7_eof.py` — finite http `.ts` still ends honestly | **PASS**, `restarts=2`, "source ended … (ffmpeg exit 0)" |
+| `test_h8_ended.js` — bounded replay, Persian panel | **PASS** |
+| `test_p2_hd_dropout.py` | **21 / 0** |
+| `test_p3_start_latency.py` | **7 / 0** |
+| `test_p4_stale_error.py` | **11 / 0** |
+| `test_ws.py` | **58 / 0** |
+| `test_p1_vlc_dedupe.py` | **29 / 0** |
+| `test_p1_vlc_spawn.js` | **ERRORS (0)**, now exit 0 |
+| `smoke.js` residential | **ERRORS (0)** + the same 10 named skips |
+| `smoke.js` hotel | **ERRORS (0)**, no skips, `boot screen = scr-bootvideo` |
+| `test_slim_boot.js` | **ALL PASS**, 5 tiles, HOTEL share 0 % |
+| `test_ad.js` | exit 0, reached `scr-player` |
+| `py_compile` / `node --check` / `bash -n` / `pyflakes` | clean (only the known unused `clen`) |
+
+Three pieces of direct evidence that M2 is live and safe, beyond the argv capture:
+
+1. **The spawned process.** Reading `/proc/<pid>/cmdline` of the real ffmpeg the
+   backend started for `http://127.0.0.1:8030/iptv2/vod/safe.ts` showed
+   `-reconnect` at argv[7], `-reconnect_streamed` at [9], `-reconnect_delay_max`
+   at [11], `-i` at [19] and the url at [20] — the options are before `-i`, where
+   input options belong.
+2. **The udp path never saw them.** The multicast session failed with
+   `attempted to set receive buffer to size 8388608 but it only ended up set as
+   425984` (exit 251), *not* with "Option reconnect not found". Had the gate
+   leaked, ffmpeg would have refused to start and the message would have been the
+   unknown-option one.
+3. **A 404 still fails fast.** `ffmpeg exit 8 … HTTP error 404 Not Found` —
+   `-reconnect_delay_max 2` kept the window bounded instead of retrying forever,
+   and P4's "a source that stays broken still fails loudly" still passes.
+
+### L6. Not done
+
+* `skip_loop_filter=48` (the APK's category-2 option) was not ported. It is a
+  *decoder* option, and the port copies video rather than decoding it
+  (`-c:v copy`, or libx264 only in transcode escalation). It would be inert on the
+  copy path and would trade error resilience for picture quality on the transcode
+  path, where the current settings were chosen deliberately in H1/H2.
+* The APK's `fflags=fastseek` was not ported: the port already passes
+  `-fflags +genpts+discardcorrupt`, which is what a live TS feed needs, and
+  `fastseek` concerns seeking in a finite file — a VOD concern the browser's own
+  player handles.
+* The ~18 s of competing receivers from `_multicast_probe`'s two passes over three
+  groups, and `playlist_for()` blocking up to 80 s for multicast, are unchanged.
+  M1 makes the *verdict* per-channel correct, which was the actual bug; the probe
+  cost is a separate performance question and touching it risks the warm-up
+  behaviour that `MC_FIRST_GRACE` was written for.
+* The round-46 field question is still open: whether the HD drop presents as
+  freeze-then-self-recover (P2-A) or as an error screen until restart (P4). M1
+  removes one cause of "this channel never works", but the field box is the only
+  place the remaining one can be identified.

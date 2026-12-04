@@ -65,6 +65,7 @@ if [ "$MODE" = "source" ]; then
        tools/smoke/test_p2_hd_dropout.py tools/smoke/test_p3_start_latency.py \
        tools/smoke/test_p4_stale_error.py \
        tools/smoke/test_slim_boot.js \
+       tools/smoke/test_m2_reconnect.py \
        tools/smoke/package.json tools/smoke/package-lock.json \
        "$STAGE/PARDIK-SOURCE/smoke/" 2>/dev/null || true
     cat > "$STAGE/PARDIK-SOURCE/TESTING.txt" <<'TEOF'
@@ -74,9 +75,11 @@ No head-end, no ffmpeg and no Windows are needed for the unit/wire tests.
 
 1. Protocol and playback-source logic (no server at all):
        cd smoke && node test_picker.js
-   35 assertions: source ordering for all 10 protocol modes, a 504-combination
-   sweep proving no "auto" label survives, the VOD field mapping, and the
-   multi-episode chooser.
+   48 assertions: source ordering for all 10 protocol modes, a 504-combination
+   sweep proving no "auto" label survives, the VOD field mapping, the
+   multi-episode chooser, and (M1, round 48) 13 assertions that a channel's
+   source order is decided by ITS OWN multicast group's probe result rather than
+   by whichever group happened to be probed first.
 
 2. Remote-control WebSockets (no server at all):
        python3 smoke/test_ws.py
@@ -120,6 +123,23 @@ No head-end, no ffmpeg and no Windows are needed for the unit/wire tests.
        curl "http://127.0.0.1:8799/api/ws/events"
    The first simulates "force channel 9"; the second must show it decoded to
    channel_number 8 (the APK is 1-based, the player 0-based).
+
+7. The ffmpeg recovery options adopted from the APK (needs a real ffmpeg, no
+   server):
+       IPTV_FFMPEG=/path/to/ffmpeg python3 smoke/test_m2_reconnect.py
+   21 assertions. The APK's own player (IjkVideoView.createPlayer(), lines
+   633-680 of the extracted source) asks ffmpeg for reconnect=1 /
+   reconnect_at_eof=1 / reconnect_delay_amx=2. This port adopts three options
+   (-reconnect, -reconnect_streamed, -reconnect_delay_max) and deliberately NOT
+   -reconnect_at_eof, because here EOF is a meaningful state: H7 finalises the
+   playlist and H8 tells the resident the channel ended. The test pins both the
+   adoption and the exclusion, and above all the safety gate: an http-protocol
+   option reaching a udp/rtsp input makes ffmpeg refuse to start, so the gate is
+   the URL scheme and these assertions prove udp and rtsp sessions never see it.
+   The option NAMES are probed from the binary at runtime, exactly as
+   rtsp_timeout_opt() probes -stimeout vs -timeout, because an option ffmpeg does
+   not know is not ignored - it prevents startup. Verified stable across ffmpeg
+   4.2.2 (the shipped Windows binary) and 9.0.2.
 
 DEFECTS_R39.md is the register: every item cites the decompiled class and line
 it came from and the file:line it was fixed in, including the ones that were
