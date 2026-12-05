@@ -23,9 +23,17 @@ dist/*
 vendor/
 !dist/*.zip
 !dist/MANIFEST.json
-!dist/PARDIK-SMART-IPTV-Win10-x64-2.7.1.71.zip
-!dist/PARDIK-SMART-IPTV-Win10-x64-2.7.2.06.zip
-!dist/PARDIK-IPTV-RonikaPalace-Kohak-Win10-x64-2.7.2.06.zip
+# Round 50: three exact-name un-ignore rules used to sit here -
+#   !dist/PARDIK-SMART-IPTV-Win10-x64-2.7.1.71.zip
+#   !dist/PARDIK-SMART-IPTV-Win10-x64-2.7.2.06.zip
+#   !dist/PARDIK-IPTV-RonikaPalace-Kohak-Win10-x64-2.7.2.06.zip
+# They were removed because the files they named are no longer in git, so the
+# rules did nothing except invite a future `git add -A` to put 12 MB binaries
+# back. Five release-page links pointed at those paths through
+# raw.githubusercontent.com and had been answering 404 since the files left the
+# repository; all five are now Drive links (see the round-50 notes in
+# dist/MANIFEST.json under "removed_entries"). Delivery of build outputs is
+# Drive-only from round 43 onward, per H9 below.
 # H9 (round 44): the !dist/*.zip rule above un-ignores EVERY zip in dist/, which
 # quietly included the two build outputs - a 99.7 MB portable bundle and a
 # 12.6 MB source bundle. MANIFEST.json records both as in_git:false (they are
@@ -39,6 +47,14 @@ dist/PARDIK-SOURCE-*.zip
 # two above - the !dist/*.zip un-ignore would otherwise let a `git add -A` after
 # a build commit it, and MANIFEST.json records it as in_git:false.
 dist/PARDIK-IPTV-SLIM-*.zip
+# Round 50 closed the same hole for the two build names H9 did not cover:
+# MODE=hotel (12.5 MB) and MODE=residential (12.4 MB). Both were caught by the
+# !dist/*.zip un-ignore above, so `git status` listed a freshly built hotel
+# bundle as untracked and one `git add -A` would have committed it. Every name
+# build_package.sh can emit is now ignored, and the three APK evidence bundles
+# (PARDIK-APK-*) stay tracked because the register cites them.
+dist/PARDIK-SMART-IPTV-Win10-x64-*.zip
+dist/PARDIK-IPTV-RonikaPalace-Kohak-Win10-x64-*.zip
 analysis/out/dex_strings.txt
 analysis/res_decoded/public.xml
 analysis/res_decoded/values-strings.xml
