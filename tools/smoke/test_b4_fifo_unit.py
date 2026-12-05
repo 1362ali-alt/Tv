@@ -185,13 +185,19 @@ if FF:
         check("ffmpeg -h full could be read (skipped: %s)" % type(e).__name__,
               True, str(e))
     lines = [l for l in out.splitlines() if "-fifo_size" in l]
-    udp_lines = [l for l in lines if "188-byte packets" in l]
+    # R53: typography-tolerant on purpose. The external reviewer's environment
+    # failed HERE while their own ffmpeg confirmed the 188-byte unit: a build
+    # that words the option "188-byte TS packets" (or drops the hyphen) is not
+    # a different unit, and a literal substring match would call that a
+    # defect. The unit is what this gate pins, not the punctuation.
+    unit_re = re.compile(r"188[\s-]*byte(?:[\s-]*[A-Za-z]+)?[\s-]*packets")
+    udp_lines = [l for l in lines if unit_re.search(l)]
     check("this ffmpeg documents -fifo_size for udp in 188-BYTE PACKETS - the "
           "assumption this whole fix rests on, read from the binary, not from "
           "memory or from a comment", bool(udp_lines),
           udp_lines[0].strip()[:150] if udp_lines else "%d -fifo_size lines, none "
           "mentioning 188-byte packets" % len(lines))
-    m = re.search(r"188-byte packets.*?default (\d+)",
+    m = re.search(r"188[\s-]*byte[^\n]*?default[\s=]*(\d+)",
                   udp_lines[0] if udp_lines else "")
     if m:
         check("and its documented default is 28672 packets (5.4 MB)",

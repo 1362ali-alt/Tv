@@ -202,14 +202,27 @@ def apply_detected_mac(store, detected):
 
     R51-10 (external review, round 51) asked for the MAC to be LOCKED after the
     first successful registration, on the reading that the APK caches it in
-    SharedPreferences. The reviewer could not confirm which overload runs and
-    labelled it "probably cached"; this repository's register records what the
-    decompiled source actually does - IptvUtil.getEthMacAddress() reads
-    /sys/class/net/eth0/address and upper-cases 17 characters of it, a fresh
-    read per call with no cache (DEFECTS_R39.md, "Not defects ... MAC case").
-    Locking would therefore invent an identity divergence from the APK this port
-    mirrors, resting on a premise its own author flagged as unverified. REJECTED
-    as written, with that evidence.
+    SharedPreferences. Round 51 rejected that as written: the round-41
+    decompile recorded in this repository's register read
+    IptvUtil.getEthMacAddress() as a fresh read of /sys/class/net/eth0/address,
+    17 upper-cased characters, per call. R53 CORRECTS THE RECORD on the same
+    reviewer's re-disassembly, which this session could neither confirm nor
+    refute from repository artifacts (no apk/dex/smali ships here, and
+    analysis/out/ holds no smali for the method): getEthMacAddress has TWO
+    overloads - the no-argument one the round-41 note describes, and a
+    Context-taking one that first reads SharedPreferences, returns a
+    17-character value if present, else reads eth0 and SAVES it - and
+    getMacAddress() calls the Context one (method_id 33876, prototype LL,
+    invoke-static). On that reading the APK does cache, and the round-41 note
+    described only the no-argument overload; the round-51 no-cache sentence
+    was an over-generalisation from one overload and is withdrawn here.
+    The engineering decision is unchanged and no longer rests on "no cache":
+    this port re-detects on every boot and offers device_mac_manual plus both
+    the in-use and the detected value in /api/diagnose, DELIBERATELY not
+    replicating the APK cache - a MAC cached from a boot where the driver was
+    not ready is exactly the wrong-identity failure a lock was meant to
+    prevent, and the override covers the operator need without it. Locking
+    after the first successful registration stays optional, and declined.
 
     What is real is the need to override the automatic answer, because R51-9
     shows the pick can name the wrong adapter on a two-NIC box. So detection
@@ -3156,7 +3169,26 @@ MULTICAST = {"url": "", "bytes": -1, "at": 0.0, "error": "", "mode": "",
 # first join deserves the full grace. If nothing has ever flowed here, waiting
 # 75 s for a path that does not exist is just a slow lie, so the session fails
 # honestly after the short socket timeout instead.
-MULTICAST["ever"] = False
+# R53: a box that has EVER received multicast keeps the patient first join
+# across reboots. settings.json is the only disk this process owns, and the
+# external review of 0a4f115 measured why it matters: at night every group is
+# cold, the boot probe sees zero, and without history the first ffmpeg of the
+# evening gets the 20 s fail-fast fuse while warm-up takes 45-60 s - the box
+# spends its restart budget dying before the group goes warm, every evening.
+MULTICAST["ever"] = bool(SETTINGS.get("multicast_ever_seen", False))
+
+
+def mark_multicast_ever():
+    """R53: record "this machine does receive multicast" in memory AND on disk.
+
+    The in-memory flag decides the first-join fuse; the settings key survives
+    the reboot that would otherwise forget an evening of good picture.
+    Settings.set() saves, and the get() guard keeps every later flip (probe
+    thread, check() thread) from rewriting the file again - one write per box
+    lifetime, from whichever thread sees the first byte."""
+    MULTICAST["ever"] = True
+    if not SETTINGS.get("multicast_ever_seen", False):
+        SETTINGS.set("multicast_ever_seen", True)
 # udp group urls seen in channel lists / play sessions; the per-session probe
 # joins two of them as neighbours so "THIS group is dead" can be told apart
 # from "the whole network is blind" (field 2026-11-30, GEM SPORT 2 HD).
@@ -3421,7 +3453,8 @@ def schedule_multicast_probe(chans, force=False):
             # start-up path needs to know whether a silent group is probably
             # COLD (path works, head-end has not started transmitting) or
             # probably IMPOSSIBLE (nothing has ever arrived on any group).
-            MULTICAST["ever"] = True
+            # R53: and now durable across the reboot too, via settings.json.
+            mark_multicast_ever()
         append_log("MULTICAST %s bytes=%d %s | groups %d/%d flowed"
                    % (url, got, err, flowed, len(groups)))
         CONNECTION.note("multicast probe %s -> %d bytes %s (%d/%d groups)"
@@ -3864,6 +3897,16 @@ class StreamSession(object):
         method so tools/smoke/test_p2_hd_dropout.py can assert the decision for
         every state instead of trusting a comment.
 
+        R53-1 (external review of 0a4f115, round 53): the fail-fast 20 s first
+        join now has a narrower population. "ever" is persisted in
+        settings.json (mark_multicast_ever) so an evening of good picture
+        survives the reboot, and a head-end handshake this process answered
+        (CONNECTION.connected) counts as evidence that the box is not the
+        structurally-broken population either. Only no-history AND
+        no-answered-handshake keeps 20 s. The round-52 dead-flip regression
+        that made "ever" wrong after every boot in 0a4f115 is fixed here and
+        ast-pinned in test_r51_review.py.
+
         R51-1 (external review, round 51) - CONFIRMED by reading, and it is P3's
         own argument left half-applied. This returned 20 s for every state except
         a patient first join, so MC_RESUME_GRACE never reached ffmpeg at all:
@@ -3879,7 +3922,21 @@ class StreamSession(object):
         keeps its ever-gated choice and unicast keeps 20 s.
         """
         if self.is_mc and self.first_media is None:
-            return int((MC_FIRST_GRACE if MULTICAST.get("ever") else 20) * 1000000)
+            # R53: the 20 s fail-fast first join was written for the box where
+            # multicast is structurally impossible (firewall, a VPN adapter
+            # swallowing the membership) - waiting 75 s there only delays the
+            # error page. But "nothing has arrived YET in this process" is not
+            # that population: after every reboot ever=False until the first
+            # byte, so a healthy box restarted at night died at 20 s while the
+            # group warmed for 45-60 s (external review of 0a4f115, item 1).
+            # Two measured signals now separate the populations: multicast has
+            # ever arrived on this box (persisted since R53), or the head-end
+            # control plane answered THIS process - ConnectionEngine.connected,
+            # the same four calls the APK ties its connected flag to. Either
+            # one earns the patient first join; only a box with no multicast
+            # history AND no answered handshake fails fast.
+            patient = MULTICAST.get("ever") or CONNECTION.connected
+            return int((MC_FIRST_GRACE if patient else 20) * 1000000)
         if self.is_mc:
             return int(MC_RESUME_GRACE * 1000000)
         return 20 * 1000000
@@ -4266,6 +4323,25 @@ class StreamSession(object):
             # mid-stream leash.
             if self.first_media is None and os.path.exists(self.playlist):
                 self.first_media = time.time()
+                if self.is_mc:
+                    # P3 (round 46): a SECOND, independent source of truth for
+                    # "this machine does receive multicast". The channel-list
+                    # probe only ever visits three groups, so three cold or dead
+                    # ones could otherwise leave MULTICAST["ever"] false and
+                    # withhold the patient first join from every later channel -
+                    # the exact machine that most needs it. Media actually
+                    # arriving beats any probe.
+                    # R53: in 0a4f115 this block was DEAD. The R52 segment-scan
+                    # insert landed between the first_media stamp and this
+                    # `if`, dropping it under the scan's `except OSError:
+                    # pass`, where nothing after the `pass` could ever run -
+                    # media arriving never flipped "ever", exactly the symptom
+                    # the external review of 0a4f115 measured ("ever is wrong
+                    # after every boot"). Restored at its own indentation, and
+                    # test_r51_review.py now pins the CLASS of the bug with an
+                    # ast walk: no MULTICAST["ever"] assignment may live inside
+                    # an except handler.
+                    mark_multicast_ever()
             # R52: count each segment file once, the first check() that sees
             # it. ffmpeg deletes segments outside the sliding window, so a
             # directory-size snapshot would forget them; the seen-set makes
@@ -4284,15 +4360,6 @@ class StreamSession(object):
                         pass
             except OSError:
                 pass
-                if self.is_mc:
-                    # P3 (round 46): a SECOND, independent source of truth for
-                    # "this machine does receive multicast". The channel-list
-                    # probe only ever visits three groups, so three cold or dead
-                    # ones could otherwise leave MULTICAST["ever"] false and
-                    # withhold the patient first join from every later channel -
-                    # the exact machine that most needs it. Media actually
-                    # arriving beats any probe.
-                    MULTICAST["ever"] = True
             # R51-2: give the budget back once the source has been healthy for
             # a while. Both conditions are required - time since the last
             # restart AND media flowing now - so a source that keeps failing can
@@ -4573,8 +4640,16 @@ class StreamEngine(object):
             # an endless 404 "waiting" is what kept the screen silently black.
             rc = s.proc.poll() if s.proc is not None else None
             if rc is not None:
-                s.error = ("ffmpeg exited (%s) before any media: %s"
-                           % (rc, " | ".join(list(s.log)[-3:]) or "no output"))
+                # R53: name the OS cap HERE too. This handler-side writer and
+                # check()'s death branch race to set the first error, and the
+                # `if not self.error` guard means the winner is the only one
+                # the resident ever reads - so a writer that forgets
+                # rcvbuf_note() silently deletes the P2 diagnosis (measured:
+                # test_p2 part 5 failed on exactly this race). The no-data
+                # branch below already appended it; the exit branch now does.
+                s.error = ("ffmpeg exited (%s) before any media: %s%s"
+                           % (rc, " | ".join(list(s.log)[-3:]) or "no output",
+                              s.rcvbuf_note()))
             else:
                 s.error = ("no-data: nothing arrived from the source in %d s "
                            "(ffmpeg still waiting on it)%s"

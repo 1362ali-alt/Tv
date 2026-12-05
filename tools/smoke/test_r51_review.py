@@ -220,6 +220,63 @@ try:
 finally:
     B.MULTICAST["ever"] = ever
 
+# --- R53: which populations earn the patient first join ------------------ #
+was_con = B.CONNECTION.connected
+try:
+    B.MULTICAST["ever"] = False
+    B.CONNECTION.connected = False
+    h = sess(MC)
+    check("R53: no history AND no answered handshake keeps the fail-fast 20 s "
+          "first join (the structurally-broken-firewall population)",
+          h.socket_timeout_us() == 20 * 1000000, h.socket_timeout_us())
+    B.CONNECTION.connected = True
+    check("R53: a head-end handshake THIS process answered earns the patient "
+          "first join - a healthy box rebooted at night is not the broken "
+          "population (review of 0a4f115, item 1)",
+          h.socket_timeout_us() == int(B.MC_FIRST_GRACE * 1000000),
+          h.socket_timeout_us())
+    B.CONNECTION.connected = False
+    B.MULTICAST["ever"] = True
+    check("R53: persisted history alone also earns it (ever=True, handshake "
+          "down) - the settings key is what survives the reboot",
+          h.socket_timeout_us() == int(B.MC_FIRST_GRACE * 1000000),
+          h.socket_timeout_us())
+finally:
+    B.CONNECTION.connected = was_con
+    B.MULTICAST["ever"] = ever
+
+
+class _FakeSettings(object):
+    def __init__(self):
+        self.d = {}
+        self.saves = 0
+
+    def get(self, k, default=None):
+        return self.d.get(k, default)
+
+    def set(self, k, v):
+        self.d[k] = v
+        self.saves += 1
+
+    def save(self):
+        self.saves += 1
+
+
+old_settings, old_ever2 = B.SETTINGS, B.MULTICAST.get("ever")
+try:
+    B.SETTINGS = _FakeSettings()
+    B.MULTICAST["ever"] = False
+    B.mark_multicast_ever()
+    B.mark_multicast_ever()
+    check("R53: the first multicast byte persists ever to settings exactly "
+          "once, no matter how many threads flip it afterwards",
+          B.SETTINGS.d.get("multicast_ever_seen") is True
+          and B.SETTINGS.saves == 1, (B.SETTINGS.d, B.SETTINGS.saves))
+    check("R53: and the in-memory flag flips with it",
+          B.MULTICAST["ever"] is True)
+finally:
+    B.SETTINGS, B.MULTICAST["ever"] = old_settings, old_ever2
+
 for src, lab in ((RTSP, "rtsp"), (HTTP_TS, "http")):
     u = sess(src, first_media=time.time())
     check("unicast (%s) keeps its 20 s fuse - #1 touched multicast only" % lab,
@@ -575,6 +632,45 @@ check("R52: bytes_in is counted from the HLS dir (ffmpeg's stdout is DEVNULL) "
       "and the seen-set makes it cumulative across segment deletion",
       "self._seg_seen" in src_txt
       and "self.bytes_in += os.path.getsize" in src_txt)
+
+import ast as _ast
+_tree = _ast.parse(src_txt)
+
+
+def _ever_target(t):
+    return (isinstance(t, _ast.Subscript) and isinstance(t.value, _ast.Name)
+            and t.value.id == "MULTICAST"
+            and isinstance(getattr(t, "slice", None), _ast.Constant)
+            and t.slice.value == "ever")
+
+
+_ever_in_except = [hh for hh in _ast.walk(_tree)
+                   if isinstance(hh, _ast.ExceptHandler)
+                   for aa in _ast.walk(hh) if isinstance(aa, _ast.Assign)
+                   and any(_ever_target(tt) for tt in aa.targets)]
+check("R53: no MULTICAST[\"ever\"] assignment hides under an except handler - "
+      "the structural pin for the 0a4f115 dead-flip (statements after a bare "
+      "pass in an except body never run)",
+      not _ever_in_except, len(_ever_in_except))
+check("R53: boot loads the persisted ever flag from settings.json",
+      'MULTICAST["ever"] = bool(SETTINGS.get("multicast_ever_seen"' in src_txt)
+check("R53: both flip sites (probe and media arrival) go through the "
+      "persisting helper",
+      src_txt.count("mark_multicast_ever()") >= 2
+      and "def mark_multicast_ever" in src_txt,
+      src_txt.count("mark_multicast_ever()"))
+check("R53: the MAC docstring no longer claims the APK has no cache - it "
+      "names the two overloads, the re-disassembly this repo cannot "
+      "reproduce, and the deliberate divergence",
+      "getEthMacAddress has TWO" in src_txt
+      and "method_id 33876" in src_txt
+      and "read per call with no cache" not in src_txt)
+check("R53: the /stream/play handler's exit branch names the OS cap like "
+      "every other error writer - two writers race for the first error and "
+      "the resident only ever reads the winner",
+      "before any media: %s%s" in src_txt
+      and src_txt.count("rcvbuf_note()") >= 5,
+      src_txt.count("rcvbuf_note()"))
 check("POST /api/stream/stop is routed", '"/api/stream/stop"' in src_txt)
 check("the route rejects a non-playable source with 400, not 500 (N1's shape: "
       "this endpoint would otherwise be another way to aim the backend at an "
@@ -863,5 +959,7 @@ if FAIL:
 print("R51: the review's items #1 #2 #3 #4 #5 #9 #12 (+ NEW-a, NEW-b) are "
       "fixed, and no measured grace moved. R52: the byte counter, the "
       "trigger-named hand-off and the guest-facing upstream verdict are "
+      "pinned. R53: the persisted ever flag, the handshake-gated patient "
+      "first join, the dead-flip ast pin and the corrected MAC record are "
       "pinned.")
 sys.exit(0)
