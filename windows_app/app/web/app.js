@@ -2209,6 +2209,19 @@ function playStale(gen) {
   return gen !== S._playGen;
 }
 
+/* R51-3 (external review, round 51): the two moments of the mid-play stall
+   watchdog, split because "say something" and "give up on the internal player"
+   are not the same event on a multicast source. STALL_SAY_MS is the old 15 s -
+   the field complaint it answers is "no picture and no error message at all",
+   and that must stay fast. STALL_MC_ESCALATE_MS is when a udp source is allowed
+   to escalate into the automatic VLC hand-off: 55 s, i.e. five seconds INSIDE
+   the backend's own MC_RESUME_GRACE=60 s socket fuse (R51-1), so the page stops
+   waiting at about the moment ffmpeg does instead of 45 s earlier. Between the
+   two the overlay is up with an honest message, a retry button and a VLC button
+   - the guest is never trapped, they can force the hand-off immediately. */
+const STALL_SAY_MS = 15000;
+const STALL_MC_ESCALATE_MS = 55000;
+
 async function playItem(item, opts) {
   const gen = (S._playGen = (S._playGen || 0) + 1);
   S.playerCtx.item = item;
@@ -2409,8 +2422,31 @@ async function playItem(item, opts) {
       S.hls = new Hls({ manifestLoadingTimeOut: (proto === "udp" ? 85000 : 38000),
                         manifestLoadingMaxRetry: 1,
                         levelLoadingTimeOut: 15000, fragLoadingTimeOut: 20000,
-                        liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 6,
-                        maxBufferLength: 12, backBufferLength: 6 });
+                        /* R51-5 (external review, round 51): liveSyncDurationCount
+                           IS the cushion - hls.js holds count x targetDuration of
+                           media between the playhead and the live edge, and that
+                           stored media is what carries a guest across a short gap
+                           in the feed. udp gets 3 where everything else keeps 2.
+                           Arithmetic against our own muxer settings (-hls_time 2,
+                           -hls_list_size 6 = a 12 s window): the cushion goes
+                           2x2=4 s -> 3x2=6 s, so +2 s of stored media for +2 s of
+                           latency behind live - the trade the review named, and on
+                           a feed whose cold-group recovery costs 45-60 s two more
+                           seconds of latency is cheap. maxBufferLength 20 for udp
+                           is HEADROOM, not a second gain: with a 12 s playlist
+                           window the forward buffer cannot exceed what the window
+                           holds, so raising the cap alone changes nothing today -
+                           it is set so the cushion survives a future window change
+                           instead of being silently clipped at 12. Deliberately
+                           NOT changed: the muxer window itself. A larger
+                           -hls_list_size would buy a larger cushion at the cost of
+                           more segments on a hotel PC's disk, and against a 45-60 s
+                           recovery a 14 s cushion is not what stands between
+                           working and not - holding the IGMP join (R51-1) is. */
+                        liveSyncDurationCount: kind === "udp" ? 3 : 2,
+                        liveMaxLatencyDurationCount: 6,
+                        maxBufferLength: kind === "udp" ? 20 : 12,
+                        backBufferLength: 6 });
       S.hls.loadSource(playUrl);
       S.hls.attachMedia(video);
       S.hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play().catch(() => {}); });
@@ -2434,23 +2470,49 @@ async function playItem(item, opts) {
     showPlayerError("player setup exception: " + ((e && e.message) || e));
   }
   video.onplaying = () => {
-    clearTimeout(S._playW); clearTimeout(S._stallW);
+    clearTimeout(S._playW); clearTimeout(S._stallW); clearTimeout(S._stallW2);
     $("#player-loading").style.display = "none"; stopLoadAnim(); $("#player-error").hidden = true; applySpeed();
   };
   video.onwaiting = () => {
     $("#player-loading").style.display = "flex"; startLoadAnim();
     /* mid-play stall watchdog: no new media for 15 s must SAY so - the
-       field complaint was "no picture and no error message at all". */
-    clearTimeout(S._stallW);
+       field complaint was "no picture and no error message at all".
+       R51-3: saying it and ESCALATING used to be one event, and on multicast
+       that cost the picture. The 15 s watchdog called showPlayerError with
+       {stall:true}, whose last act is an automatic handToVlc() - while ffmpeg
+       was still a member of the group and, after R51-1, still holding that
+       membership for 60 s. So a 15 s gap opened a VLC window on top of the app
+       and put TWO receivers on one HD feed (start()'s own comment: two ffmpegs
+       on one group double the loss), for a gap that the join was about to heal.
+       Stage 1 therefore only says it, with opts.recovering keeping the
+       automatic hand-off out; stage 2 escalates at STALL_MC_ESCALATE_MS if the
+       picture has still not come back. Non-udp sources keep the single 15 s
+       stage: there is no cold group to wait for, and a stalled VOD or http feed
+       should fail fast into the ladder exactly as it always did. */
+    clearTimeout(S._stallW); clearTimeout(S._stallW2);
     S._stallW = setTimeout(() => {
-      if (!video.paused || video.readyState < 3) {
+      if (video.paused && video.readyState >= 3) return;   // it came back
+      if (kind !== "udp") {
         showPlayerError(t("stall_watchdog",
           "تصویر متوقف شد: ۱۵ ثانیه دادهٔ جدید از سرچشمه نرسید"), { stall: true });
+        return;
       }
-    }, 15000);
+      showPlayerError(t("stall_recovering",
+        "تصویر متوقف شد: ۱۵ ثانیه دادهٔ جدید از سرچشمه نرسید. عضویت در گروه " +
+        "مولتی‌کست نگه داشته شده و تا ۵۵ ثانیه برای بازگشتِ خودکارِ تصویر صبر " +
+        "می‌کنیم؛ برای پخشِ فوری می‌توانید همین‌جا VLC را بزنید."),
+        { stall: true, recovering: true });
+      clearTimeout(S._stallW2);
+      S._stallW2 = setTimeout(() => {
+        if (video.paused && video.readyState >= 3) return;
+        showPlayerError(t("stall_watchdog_mc",
+          "تصویر برنگشت: ۵۵ ثانیه دادهٔ جدید از گروه مولتی‌کست نرسید"),
+          { stall: true });
+      }, STALL_MC_ESCALATE_MS - STALL_SAY_MS);
+    }, STALL_SAY_MS);
   };
   video.ontimeupdate = () => {
-    clearTimeout(S._playW); clearTimeout(S._stallW);
+    clearTimeout(S._playW); clearTimeout(S._stallW); clearTimeout(S._stallW2);
     /* BBC field case: audio plays, picture stays black - the video track is
        undecodable while audio slips through. currentTime advancing with
        videoWidth 0 is that signature; name it and hand the channel over. */
@@ -2476,7 +2538,7 @@ async function playItem(item, opts) {
      picking another channel. Route it through showPlayerError, which already
      owns the whole recovery ladder. */
   video.onended = () => {
-    clearTimeout(S._playW); clearTimeout(S._stallW);
+    clearTimeout(S._playW); clearTimeout(S._stallW); clearTimeout(S._stallW2);
     if (S.ad) return;                      // playAd owns this case (finishAd)
     if (S.cur !== "scr-player") return;    // the guest already left the player
     showPlayerError(t("stream_ended",
@@ -2735,7 +2797,12 @@ async function showPlayerError(extra, opts) {
      failure, or the no-data/stall watchdogs) hands over to the bundled VLC
      once - if VLC cannot play it either, the network is the problem and the
      diagnosis lines above say so. */
-  const stall = !!(opts && opts.stall);
+  /* R51-3: opts.recovering is stage 1 of the multicast stall watchdog - say
+     it, keep the join, do not hand over yet. Only the AUTOMATIC hand-off below
+     is suppressed; the overlay's own VLC button still calls handToVlc(true),
+     so a guest who does not want to wait is one press away from the same
+     outcome, and stage 2 arrives at 55 s if the picture never comes back. */
+  const stall = !!(opts && opts.stall) && !(opts && opts.recovering);
   /* 2026-11-28 field: one handoff per SESSION left every later channel
      stranded on a dead in-app path (and the session's single handoff had
      died on the VLC flag bug). Hand off once per CHANNEL instead.
@@ -2803,8 +2870,23 @@ function vlcHandoff(url, title, force) {
       if (!(r && r.ok)) return null;
       if (key) S._vlcHanded[key] = true;
       /* VLC IS the player now: disarm the watchdogs and the media element so
-         nothing can fail again on a stream nobody is watching any more. */
-      clearTimeout(S._playW); clearTimeout(S._stallW);
+         nothing can fail again on a stream nobody is watching any more.
+         R51-4: and stop the backend's ffmpeg session for this source. The
+         hand-off tore down OUR player but left the remux running until
+         _reaper() noticed 120 s of no use, so the box pulled the same
+         multicast group twice - VLC natively and ffmpeg for nobody - which is
+         the double loss start()'s comment warns about, on the exact channel the
+         guest is trying to watch. Only on success (r.ok): a failed hand-off
+         keeps the session alive so the guest's retry is instant, and playItem
+         re-arming itself for the next item never reaches this line, so a zap
+         keeps its warm spare. Fire-and-forget by design - if the POST is lost
+         the reaper still collects the session, exactly as before. */
+      clearTimeout(S._playW); clearTimeout(S._stallW); clearTimeout(S._stallW2);
+      try {
+        apiPost("/api/stream/stop",
+                { src: src, mode: (S.playerCtx || {}).mode || "copy" })
+          .catch(() => {});
+      } catch (e) {}
       try { if (S.hls) { S.hls.destroy(); S.hls = null; } } catch (e) {}
       try {
         const v = $("#video");
@@ -2902,7 +2984,7 @@ function stopVideo(hideScreen) {
   /* Leaving the player must disarm the watchdogs: a _playW/_stallW that
      survives past stopVideo fires its overlay (and its one-shot VLC
      hand-over) while the user is somewhere in the menus. */
-  clearTimeout(S._playW); clearTimeout(S._stallW);
+  clearTimeout(S._playW); clearTimeout(S._stallW); clearTimeout(S._stallW2);
   const video = $("#video");
   try { if (S.hls) { S.hls.destroy(); S.hls = null; } } catch (e) {}
   try { video.pause(); video.removeAttribute("src"); video.load(); } catch (e) {}
@@ -2913,6 +2995,24 @@ function stopVideo(hideScreen) {
        while the resident was back in the menus. hideScreen===false is playItem
        re-arming itself, which must NOT close a hand-off made moments earlier. */
     stopExternalPlayer("left player");
+    /* R51-4: and tell the backend nobody is watching this source any more.
+       The gate is the same one ب‌-۷ established for reportPlaying(""): this
+       block runs ONLY when the guest really left the player, never when playItem
+       re-arms for the next channel (hideScreen===false) and never for an ad
+       swap. So a zap keeps its warm spare - going back to a just-watched
+       channel is still instant - and the backend's own cap
+       (MAX_LIVE_SESSIONS=2, _evict_lru) is what bounds how many spares may sit
+       there, instead of a 120 s reaper that let a whole evening of zapping
+       accumulate ffmpeg processes. Fire-and-forget: if this POST is lost the
+       reaper still collects the session exactly as it did before. */
+    try {
+      const gone = (S.playerCtx || {}).origSrc;
+      if (gone) {
+        apiPost("/api/stream/stop",
+                { src: gone, mode: (S.playerCtx || {}).mode || "copy" })
+          .catch(() => {});
+      }
+    } catch (e) {}
   }
 }
 function pollEpg(item) {

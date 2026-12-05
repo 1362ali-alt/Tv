@@ -188,6 +188,57 @@ def data_dir():
     return d
 
 
+def mac_is_real(mac):
+    """A MAC the platform can key a client record by: six hex octets, and not
+    Android's own placeholder for "no adapter could be read"."""
+    m = str(mac or "").strip().upper()
+    return (bool(re.match(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$", m))
+            and m != "02:00:00:00:00:00")
+
+
+def apply_detected_mac(store, detected):
+    """Write the freshly detected MAC into a settings dict, honouring an
+    explicit override. Returns the MAC now in use.
+
+    R51-10 (external review, round 51) asked for the MAC to be LOCKED after the
+    first successful registration, on the reading that the APK caches it in
+    SharedPreferences. The reviewer could not confirm which overload runs and
+    labelled it "probably cached"; this repository's register records what the
+    decompiled source actually does - IptvUtil.getEthMacAddress() reads
+    /sys/class/net/eth0/address and upper-cases 17 characters of it, a fresh
+    read per call with no cache (DEFECTS_R39.md, "Not defects ... MAC case").
+    Locking would therefore invent an identity divergence from the APK this port
+    mirrors, resting on a premise its own author flagged as unverified. REJECTED
+    as written, with that evidence.
+
+    What is real is the need to override the automatic answer, because R51-9
+    shows the pick can name the wrong adapter on a two-NIC box. So detection
+    still runs on every start (APK-faithful), what it produced is always kept
+    for diagnosis, and one explicit flag - device_mac_manual, set by whoever
+    POSTs /api/settings with a MAC they mean - is the only thing that stops a
+    later detection overwriting it. No hidden lock; /api/diagnose shows the
+    value in use, the value detected, and which strategy named the adapter.
+    """
+    detected = str(detected or "").strip().upper()
+    stored = str(store.get("device_mac") or "").strip().upper()
+    store["device_mac_detected"] = detected
+    if store.get("device_mac_manual") and mac_is_real(stored):
+        if detected and detected != stored:
+            try:
+                append_log("MAC override active: adapters report %s, settings "
+                           "keep %s" % (detected, stored))
+            except Exception:
+                pass
+        return stored
+    if mac_is_real(detected):
+        store["device_mac"] = detected
+        return detected
+    if mac_is_real(stored):
+        return stored
+    store["device_mac"] = "02:00:00:00:00:00"
+    return store["device_mac"]
+
+
 class Settings(object):
     def __init__(self):
         self.path = os.path.join(data_dir(), "settings.json")
@@ -197,15 +248,14 @@ class Settings(object):
         # IptvUtil.getMacAddress() resolves the identity at run time
         # (eth0 -> wlan0 -> serial -> 02:00:00:00:00:00) and the platform server
         # keys the client record by MAC, so refresh it on every start: a box that
-        # was on Wi-Fi yesterday may be cabled today. The stored value is only the
-        # fallback for when no adapter can be read.
-        mac = detect_mac()
-        if mac and mac != "02:00:00:00:00:00":
-            self.d["device_mac"] = mac
-        elif not self.d.get("device_mac"):
-            self.d["device_mac"] = mac or "02:00:00:00:00:00"
+        # was on Wi-Fi yesterday may be cabled today. R51-10 kept that behaviour
+        # (the APK re-reads, it does not cache) and added the one thing that was
+        # missing: an explicit override survives detection, and what detection
+        # saw is recorded beside it. See apply_detected_mac().
+        apply_detected_mac(self.d, detect_mac())
         self.d["device_iface"] = NETWORK.get("iface", "")
         self.d["device_iface_kind"] = NETWORK.get("kind", "unknown")
+        self.d["device_mac_source"] = NETWORK.get("mac_source", "")
         self.save()
 
     def load(self):
@@ -341,6 +391,34 @@ WIRED_HINTS = ("ethernet", "gbe", "gigabit", " lan", "lan ", "pci e", "pcie",
                "realtek", "atheros", "intel(r) eth", "broadcom netxtreme")
 
 
+def _iface_ipv4(name):
+    """The primary IPv4 bound to one interface, without shelling out.
+
+    Off-Windows half of R51-9's "which adapter owns the address we report?"
+    question; on Windows Get-NetIPAddress answers it in the same batch as the
+    adapter list. SIOCGIFADDR returns the primary address, which is all
+    detect_network() needs. Any failure is an empty list, and an empty list
+    leaves the previous adapter-ranking behaviour exactly as it was - this can
+    refine the answer, never remove one.
+    """
+    try:
+        import fcntl
+        import struct
+    except ImportError:
+        return []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = fcntl.ioctl(s.fileno(), 0x8915,   # SIOCGIFADDR
+                                 struct.pack("256s", str(name)[:15].encode("utf-8")))
+            ip = socket.inet_ntoa(packed[20:24])
+        finally:
+            s.close()
+        return [ip] if ip else []
+    except Exception:
+        return []
+
+
 def detect_interfaces():
     """Physical adapters as [{name, mac, kind, up}] - kind is ethernet|wifi|other.
     IptvUtil.getMacAddress() reads eth0 first and only then wlan0, because the
@@ -392,21 +470,85 @@ def detect_interfaces():
                 out.append({"name": n, "mac": mac, "kind": kind, "up": up})
         except Exception:
             pass
+    # R51-9 (external review, round 51): every adapter now also carries the IPv4
+    # addresses it owns, so detect_network() can answer "which adapter does the
+    # IP we report belong to?" instead of ranking wired adapters and hoping.
+    # Additive and best-effort: a failed lookup leaves ips empty and the old
+    # ranking decides, so this cannot make identity detection worse than it was.
+    for a in out:
+        a.setdefault("ips", [])
+    if out and os.name == "nt":
+        by_alias = {}
+        try:
+            ps2 = ("Get-NetIPAddress -AddressFamily IPv4 | "
+                   "Select-Object InterfaceAlias,IPAddress | ConvertTo-Json -Compress")
+            r2 = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                                 "-Command", ps2], capture_output=True, timeout=12,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            txt2 = (r2.stdout or b"").decode("utf-8", "replace").strip()
+            rows = json.loads(txt2) if txt2 else []
+            if isinstance(rows, dict):
+                rows = [rows]
+            for e in rows:
+                alias = (e.get("InterfaceAlias") or "").strip()
+                ip = (e.get("IPAddress") or "").strip()
+                if alias and ip:
+                    by_alias.setdefault(alias, []).append(ip)
+        except Exception:
+            by_alias = {}
+        for a in out:
+            if by_alias.get(a.get("name")):
+                a["ips"] = by_alias[a["name"]]
+    elif out:
+        for a in out:
+            ips = _iface_ipv4(a.get("name"))
+            if ips:
+                a["ips"] = ips
     return out
 
 
 def detect_network():
-    """The identity the platform server knows this client by."""
+    """The identity the platform server knows this client by.
+
+    R51-9 (external review, round 51): the MAC used to come from the
+    highest-ranked UP wired adapter while the IP came from detect_local_ip(),
+    which asks the routing table about the HEAD-END. On a two-NIC box those are
+    two different questions with two different answers, so GetRoomInfo could
+    report one adapter's address beside another adapter's MAC - and the
+    2026-11-30 field box was exactly that shape (detect_local_ip()'s own
+    docstring records it: the blind wired adapter's address was reported while
+    multicast flowed elsewhere). The platform keys the client record by MAC, so
+    a MAC from an adapter that carries no IPTV traffic is an identity that does
+    not describe the connection in use.
+
+    Now the address decides: the adapter that OWNS the IP detect_local_ip()
+    returned supplies the MAC, the name and the kind. A loopback address owns
+    nothing and is skipped, so the smoke environment and the field's mscore
+    config (streamMediaIp 127.0.0.1) fall through to the old ranking rather than
+    to a fabricated answer. mac_source names which strategy answered, because
+    "the MAC is wrong" is only actionable if the box can say how it chose.
+    """
     rank = {"ethernet": 0, "wifi": 1, "other": 2}
     ifs = detect_interfaces()
     up = sorted([i for i in ifs if i["up"]], key=lambda i: rank.get(i["kind"], 3))
-    chosen = up[0] if up else (sorted(ifs, key=lambda i: rank.get(i["kind"], 3))[:1] or [None])[0]
+    ranked = up[0] if up else (sorted(ifs, key=lambda i: rank.get(i["kind"], 3))[:1] or [None])[0]
     ip = detect_local_ip()
+    owner = None
+    if ip and not ip.startswith("127."):
+        for i in ifs:
+            if ip in (i.get("ips") or []):
+                owner = i
+                break
+    chosen = owner or ranked
+    mac_source = ("ip-owner" if owner else
+                  "ranked-up" if up else
+                  "ranked-any" if ranked else "none")
     if not chosen:
         return {"mac": _mac_fallback(), "iface": "", "kind": "unknown", "ip": ip,
-                "wired": False, "interfaces": ifs}
+                "wired": False, "interfaces": ifs, "mac_source": mac_source}
     return {"mac": chosen["mac"], "iface": chosen["name"], "kind": chosen["kind"],
-            "ip": ip, "wired": chosen["kind"] == "ethernet", "interfaces": ifs}
+            "ip": ip, "wired": chosen["kind"] == "ethernet", "interfaces": ifs,
+            "mac_source": mac_source}
 
 
 def detect_mac():
@@ -431,6 +573,20 @@ def refresh_network(background=False):
             net = detect_network()
             if net:
                 NETWORK = net
+                # R51-9/R51-10: keep the SETTINGS copy of the identity in step
+                # with the live one. This background refresh runs seconds after
+                # boot, i.e. after Settings.__init__ recorded whatever the
+                # seeded NETWORK still held (the serial-derived fallback), so
+                # without this the diagnostic pair device_mac_detected /
+                # device_mac_source that /api/config publishes stayed at its
+                # boot-time values until somebody POSTed /api/network - and a
+                # technician asking "which adapter did it pick, and did a human
+                # override it?" would read a stale answer. Same override-
+                # respecting write as the other two call sites, so an explicit
+                # device_mac_manual still wins.
+                apply_detected_mac(SETTINGS.d, net.get("mac"))
+                SETTINGS.d["device_mac_source"] = net.get("mac_source", "")
+                SETTINGS.save()
         except Exception as e:
             try:
                 append_log("network refresh failed: %r" % (e,))
@@ -1898,12 +2054,22 @@ def diagnose():
     """Pre-flight check for live playback: is the head-end reachable, does it hand
     out channels, and can this machine actually play the URLs it returns?
     Everything the UI shows in Settings -> "Connection check" comes from here."""
+    # R51-9 / R51-10: "the MAC is wrong" is only actionable if the box can say
+    # HOW it chose the adapter and whether a human overrode the answer. This is
+    # the section a technician reads in Settings -> Connection check, so it
+    # carries the strategy name beside the value, and the detected-vs-in-use
+    # pair that makes an override visible instead of mysterious. Additive: the
+    # page reads network.mac and network.ip by name (app.js), never the keys.
+    net = {k: NETWORK.get(k) for k in ("mac", "iface", "kind", "ip", "wired",
+                                       "mac_source")}
+    net["mac_detected"] = SETTINGS.get("device_mac_detected") or ""
+    net["mac_manual"] = bool(SETTINGS.get("device_mac_manual"))
     out = {
         "mode": APP_MODE,
         "server": {"ip": SETTINGS.get("server_ip"), "port": SETTINGS.get("server_port"),
                    "rtsp_port": SETTINGS.get("rtsp_port"), "address": SETTINGS.address()},
         "unit": SETTINGS.get("iptv_room_number") or "",
-        "network": {k: NETWORK.get(k) for k in ("mac", "iface", "kind", "ip", "wired")},
+        "network": net,
         "ffmpeg": bool(find_ffmpeg()),
         "ffmpeg_path": find_ffmpeg() or "",
         "vlc": bool(find_vlc()),
@@ -2943,6 +3109,32 @@ def udp_bind_url(url):
     multicast never arrives (VLC shows its cone, ffmpeg reads zero bytes).
     ffmpeg's udp protocol accepts ?localaddr= to choose the membership
     interface, so hand it the wired LAN address we already know."""
+    # R51-14 (found while verifying R51-12): the field head-end sends the
+    # single-slash form "udp:/@224.3.0.3:10003" - the reason norm_media_url()
+    # exists. This gate tested the RAW string, so that channel was not pinned to
+    # the probe-proven interface at all: it returned early and ffmpeg joined on
+    # the default interface, which on a box with a VPN adapter is the tunnel and
+    # the multicast never arrives (this function's own docstring). Normalising
+    # first is a no-op for every two-slash URL.
+    #
+    # MEASURED before trusting it (ffmpeg 9.0.2, -loglevel debug; the sandbox
+    # has no multicast, so every variant ends in "Input/output error" - the
+    # question was which ones REACH the udp protocol at all, and whether
+    # appending ?localaddr= to a url that already carries the "@" userinfo form
+    # is accepted):
+    #   udp:/@224.3.0.3:10003                      -> [udp @] "end receive buffer
+    #                                                  size reported is 425984"
+    #   udp://@224.3.0.3:10003                     -> identical
+    #   udp://@224.3.0.3:10003?localaddr=127.0.0.1 -> identical (THE NEW CASE)
+    #   udp://224.3.0.3:10003?localaddr=127.0.0.1  -> identical (the field's form)
+    #   udp://224.3.0.3:10003?localaddr=999.1.1.1  -> DIFFERENT: no [udp @] line
+    #     at all, i.e. an unusable localaddr dies before the socket is opened.
+    # So the option really is read, and pinning the "@" spelling behaves exactly
+    # like pinning the plain one: this fix cannot cost that channel its picture.
+    # norm_media_url() deliberately keeps the "@" - it only rewrites the
+    # scheme's slashes, and the "@" is ffmpeg's own "join with no local address
+    # preference" spelling, not something to strip.
+    url = norm_media_url(url or "")
     if not url or not url.startswith(("udp://", "rtp://")):
         return url
     lip = MULTICAST.get("iface") or ""
@@ -3488,6 +3680,30 @@ STALL_SECS = 12        # alive-but-no-media for this long = stalled source
 # the 80 s playlist_for on a cold group - gets a real second attempt instead of
 # the cached one.
 ERROR_RETRY_SECS = 20
+# R51-2 (external review, round 51): check() allows a session two automatic
+# restarts and `restarts` was only ever cleared by constructing a NEW session,
+# so a box left on one channel all evening spent the whole budget on two
+# glitches hours apart - and the third, however transient, became a permanent
+# error banner until somebody pressed retry. The budget exists for "this source
+# is failing right now", not for "this source has ever failed", so it decays:
+# RESTART_DECAY_SECS of media ACTUALLY flowing forgets the restarts. Requiring
+# flowing media is what stops a dead source farming restarts forever - decay is
+# only reachable while the picture is on.
+RESTART_DECAY_SECS = 300
+# R51-4 (external review, round 51): how many ffmpeg sessions may be ALIVE at
+# once. Nothing stopped a session when the guest zapped; _reaper() only drops
+# one 120 s after its last use, so an evening of channel-hopping left several
+# ffmpegs each pulling its own multicast group - 8-15 Mbit/s per HD channel on
+# an adapter that may be linked at 100 Mbit/s, plus a remux each on a hotel PC's
+# CPU. start()'s own comment already says two ffmpegs on one group double the
+# loss; five groups on one adapter is the same arithmetic, and it is a candidate
+# cause of the very HD dropouts this round is about. Two keeps the channel being
+# watched plus ONE warm spare, so a zap-back is still instant (on this head-end
+# a dropped group goes cold for 45-60 s, so evicting is not free) and a third
+# distinct source evicts the least recently used. Only ALIVE sessions count
+# toward the cap: a finished VOD session must keep its segments on disk, which
+# is _reaper()'s own rule and is not changed here.
+MAX_LIVE_SESSIONS = 2
 # P5 (round 46): when THIS process started. A session dir on disk outlives the
 # process that wrote it, and that has to be detectable - see StreamSession.
 PROCESS_START = time.time()
@@ -3505,11 +3721,20 @@ class StreamSession(object):
         # A stale or wrong label therefore silently downgraded a multicast
         # session to unicast behaviour. The URL scheme is the FACT and the
         # label is only a hint, so derive the protocol from the source.
-        if source.startswith(("udp://", "rtp://")):
+        # R51-14: normalise ONCE and derive every protocol decision from the
+        # normalised form. The field's single-slash "udp:/@224.3.0.3:10003"
+        # matched none of the tests below, so it kept the caller's label AND got
+        # is_mc=False - which quietly removed the cold-group protections this
+        # round exists to strengthen: socket_timeout_us() gave it 20 s instead of
+        # MC_FIRST_GRACE, stall_grace() gave it the 12 s unicast leash instead of
+        # 75 s, _restart() did not reset first_media, and playlist_for() waited
+        # 15 s instead of 80 s. Same channel, two spellings, two behaviours.
+        src = norm_media_url(source or "")
+        if src.startswith(("udp://", "rtp://")):
             protocol = "udp"
-        elif source.startswith("rtsp://"):
+        elif src.startswith("rtsp://"):
             protocol = "rtsp"
-        elif re.match(r"https?://", source or "", re.I):
+        elif re.match(r"https?://", src, re.I):
             # External review item ب‑۵ (round 50): the correction above is
             # one-directional, and the gap is the same outage M2 was written to
             # prevent, reached from the other side. A label of "udp"/"rtp"/"rtsp"
@@ -3531,11 +3756,11 @@ class StreamSession(object):
             # which is the same confused-deputy shape round 49 gated. classify()
             # returns hls/mpegts/http here, none of which select a udp or rtsp
             # option, so for any label the page can send this line is a no-op.
-            protocol = classify(source)
+            protocol = classify(src)
         self.protocol = protocol
         self.mode = mode if mode in ("copy", "transcode") else "copy"
         self.escalated = False
-        self.is_mc = source.startswith(("udp://", "rtp://"))
+        self.is_mc = src.startswith(("udp://", "rtp://"))
         # multicast joins (IGMP + head-end transmit start) are slower than
         # any unicast hop: give them a longer stall leash
         self.stall_secs = STALL_SECS_MC if self.is_mc else STALL_SECS
@@ -3576,6 +3801,20 @@ class StreamSession(object):
         self.error = None
         self.restarting = False
         self.restarts = 0
+        # R51-2: when the budget was last spent, so it can decay (see
+        # RESTART_DECAY_SECS). None until the first automatic restart.
+        self.last_restart_at = None
+        # R51 suggestion 3: ffmpeg's own loss counters, read from the stderr
+        # this process already drains. "Circular buffer overrun" is the udp ring
+        # (-fifo_size) overflowing and "Continuity check failed" is the demuxer
+        # seeing a gap in a PID's counter - the two numbers that separate "the
+        # feed is arriving damaged" from "the feed is not arriving". They were
+        # in the log tail and therefore lost after 40 lines; now they survive
+        # for the whole session and /api/streams reports them, which is what a
+        # field capture needs to settle the buffer and -discardcorrupt questions
+        # instead of arguing about them.
+        self.overruns = 0
+        self.continuity = 0
         self.first_media = None     # set once the playlist first appears
         self.announced = False      # P3: the death note is written once
         self.rcvbuf = None          # P2: {"want":N,"got":M} if the OS capped us
@@ -3611,10 +3850,27 @@ class StreamSession(object):
         re-joined and died again - three waits, 80.24 s measured, each rejoin
         risking to step over the moment the group went warm. Held out as a
         method so tools/smoke/test_p2_hd_dropout.py can assert the decision for
-        every state instead of trusting a comment."""
-        first_join = self.is_mc and self.first_media is None
-        patient = first_join and bool(MULTICAST.get("ever"))
-        return int((MC_FIRST_GRACE if patient else 20) * 1000000)
+        every state instead of trusting a comment.
+
+        R51-1 (external review, round 51) - CONFIRMED by reading, and it is P3's
+        own argument left half-applied. This returned 20 s for every state except
+        a patient first join, so MC_RESUME_GRACE never reached ffmpeg at all:
+        stall_grace() handed the WATCHDOG 60 s of patience for a multicast
+        session that had already played, while ffmpeg's own socket fuse was 20 s.
+        ffmpeg therefore exited first, the IGMP membership went with it, and on
+        this head-end a dropped group goes cold again for 45-60 s - a transient
+        cable glitch turned into a minute-long outage by the very leash written
+        to prevent that. P3's comment says the same thing about MC_FIRST_GRACE
+        ("could never be reached, because the socket timeout killed the process
+        first") and fixed the first join only. Mid-playback multicast now gets
+        the 60 s the watchdog already allowed, so the two agree; a first join
+        keeps its ever-gated choice and unicast keeps 20 s.
+        """
+        if self.is_mc and self.first_media is None:
+            return int((MC_FIRST_GRACE if MULTICAST.get("ever") else 20) * 1000000)
+        if self.is_mc:
+            return int(MC_RESUME_GRACE * 1000000)
+        return 20 * 1000000
 
     def stall_grace(self):
         """How long a session may go without NEW media before it is killed.
@@ -3668,7 +3924,11 @@ class StreamSession(object):
             # restart gains nothing from it: the first pass already told us
             # whether this machine sees the group at all.
             if self.restarts == 0:
-                neigh = [{"url": u} for u in MC_SEEN if u != self.source][:2]
+                # R51-14: compare normalised, or a single-slash spelling of the
+                # channel's own group fails to match itself and gets probed twice
+                # as its own neighbour.
+                neigh = [{"url": u} for u in MC_SEEN
+                         if norm_media_url(u) != norm_media_url(self.source)][:2]
                 schedule_multicast_probe([{"url": self.source}] + neigh,
                                          force=True)
         args = [ff, "-hide_banner", "-loglevel", "info", "-nostats", "-y"]
@@ -3685,6 +3945,10 @@ class StreamSession(object):
             # totally silent group into an ffmpeg EXIT after 5 s instead of
             # an eternal block: the session dies, the watchdog names it and
             # the player overlay finally says "no data" instead of spinning.
+            # R51-1: the fuse is socket_timeout_us() - 20 s unicast, 20 s or
+            # MC_FIRST_GRACE on a first multicast join, MC_RESUME_GRACE once the
+            # group has delivered media. This line used to say "after 5 s",
+            # which had been wrong since P3 moved it to 20 s.
             # P3 (round 46): 20 s is the right leash for a source that already
             # delivered media and then went quiet (weak cable, flaky hop - fail
             # and restart fast), and the right short fuse on a machine where no
@@ -3824,6 +4088,12 @@ class StreamSession(object):
                                 "udp receive buffer CAPPED by the OS: asked %d, "
                                 "got %d bytes - an HD feed overruns this and "
                                 "drops packets" % (want, got))
+                low = txt.lower()
+                if "circular buffer overrun" in low:
+                    self.overruns += 1
+                if ("continuity check failed" in low or "packet corrupt" in low
+                        or "non-monotonous dts" in low):
+                    self.continuity += 1
                 self.log.append(txt)
         except Exception:
             pass
@@ -3937,6 +4207,7 @@ class StreamSession(object):
             if (not self.restarting and self.restarts < 2 and watching
                     and had_media):
                 self.restarts += 1
+                self.last_restart_at = time.time()
                 self.restarting = True
                 threading.Thread(target=self._restart, daemon=True,
                                  name="ff-restart").start()
@@ -3990,6 +4261,21 @@ class StreamSession(object):
                     # the exact machine that most needs it. Media actually
                     # arriving beats any probe.
                     MULTICAST["ever"] = True
+            # R51-2: give the budget back once the source has been healthy for
+            # a while. Both conditions are required - time since the last
+            # restart AND media flowing now - so a source that keeps failing can
+            # never decay its way into an endless restart loop, while an evening
+            # of good picture is no longer charged for two glitches at teatime.
+            if (self.restarts and self.last_restart_at
+                    and (time.time() - self.last_restart_at) > RESTART_DECAY_SECS):
+                fresh = self.newest_media()
+                if fresh and (time.time() - fresh) < 30:
+                    CONNECTION.note("stream %s: %d automatic restart(s) forgotten "
+                                    "after %ds of healthy playback"
+                                    % (self.key, self.restarts,
+                                       int(time.time() - self.last_restart_at)))
+                    self.restarts = 0
+                    self.last_restart_at = None
             grace = self.stall_grace()
             if time.time() - self.started > grace:
                 # ALIVE but producing nothing: the source delivers 0 bytes and
@@ -4098,6 +4384,75 @@ class StreamEngine(object):
                     if s:
                         s.stop()
 
+    def _evict_lru(self, keep):
+        """R51-4: keep at most MAX_LIVE_SESSIONS ffmpeg processes alive.
+
+        Returns the sessions the CALLER must stop, so the engine lock is never
+        held across terminate()+wait() (up to 3 s each) - a zap must not be able
+        to block every other request behind a dying process. Only alive sessions
+        count and only alive sessions are evicted: a finished VOD session is
+        left exactly as _reaper() leaves it, segments on disk and playable.
+        The evicted session is popped here and marked restarting so neither
+        check() nor the watchdog can resurrect a process we chose to kill.
+        """
+        live = sorted([(s.last_use, k, s) for k, s in self.sessions.items()
+                       if k != keep and s.alive()], key=lambda t: t[0])
+        extra = len(live) + 1 - MAX_LIVE_SESSIONS
+        if extra <= 0:
+            return []
+        out = []
+        for _, k, s in live[:extra]:
+            self.sessions.pop(k, None)
+            s.restarting = True
+            out.append(s)
+        return out
+
+    def stop_source(self, source, mode="copy"):
+        """R51-4: stop the session for one source on the page's say-so.
+
+        Without this the page had no way to tell the backend it stopped
+        watching: stopVideo() tears down hls.js and the media element, and the
+        ffmpeg process kept pulling the multicast group until _reaper() noticed
+        120 s of no use. The case that costs the most is a VLC hand-off - VLC
+        joins the SAME group natively, so for up to two minutes the box ran two
+        receivers on one HD feed, and start()'s own comment says two ffmpegs on
+        one group double the loss. The page calls this when a hand-off SUCCEEDS
+        (VLC owns the channel) and deliberately not when it merely re-arms for
+        the next item, so a zap keeps its warm spare and a failed hand-off keeps
+        the internal session alive for an instant retry.
+        """
+        key = self.key_for(source, mode if mode in ("copy", "transcode") else "copy")
+        with self.lock:
+            s = self.sessions.pop(key, None)
+            if s is None:
+                other = "transcode" if key == self.key_for(source, "copy") else "copy"
+                s = self.sessions.pop(self.key_for(source, other), None)
+            if s is None:
+                # R51-4: last resort, match the NORMALISED url. The page sends
+                # the source exactly as /stream/play received it, so the md5 key
+                # normally agrees - but a single-slash spelling (the reason
+                # norm_media_url exists) or any other harmless variance would
+                # produce a different key, and "no session for that source"
+                # would then leave two receivers on one multicast group, which
+                # is the exact thing this endpoint was added to prevent. A
+                # lookup that can only find a session for the SAME url cannot
+                # stop the wrong one.
+                want = norm_media_url(source or "")
+                for k, cand in list(self.sessions.items()):
+                    if norm_media_url(cand.source or "") == want:
+                        s = self.sessions.pop(k, None)
+                        break
+        if s is None:
+            return {"ok": False, "stopped": 0, "reason": "no session for that source"}
+        was_alive = s.alive()
+        s.restarting = True
+        s.stop()
+        CONNECTION.note("stream %s: stopped on the page's request (VLC owns it "
+                        "or the guest left) - alive=%s overruns=%d continuity=%d"
+                        % (source, was_alive, s.overruns, s.continuity))
+        return {"ok": True, "stopped": 1, "was_alive": was_alive,
+                "overruns": s.overruns, "continuity_errors": s.continuity}
+
     def key_for(self, source, mode="copy"):
         return hashlib.md5((source + ("|t" if mode == "transcode" else "")
                             ).encode("utf-8")).hexdigest()[:16]
@@ -4114,7 +4469,9 @@ class StreamEngine(object):
                     old.stop()
                     self.sessions.pop(self.key_for(source, "copy"), None)
             s = self.sessions.get(key)
-            live = protocol in ("rtsp", "udp")
+            # R51-12: derived from the URL by the same function the session uses,
+            # not from the caller's label (see session_protocol()).
+            live = session_protocol(source, protocol) in ("rtsp", "udp")
             # P4 (round 46) - field report: "some channels still do not run".
             # The replacement test required `s.error is None`, so a session that
             # had recorded ANY error was cached for the rest of the process: the
@@ -4149,7 +4506,16 @@ class StreamEngine(object):
                 if not s.start():
                     return s
             s.last_use = time.time()
-            return s
+            victims = self._evict_lru(key)
+        for v in victims:
+            try:
+                was = v.alive()
+                v.stop()
+                CONNECTION.note("stream %s: evicted to hold the live-session cap "
+                                "at %d (alive=%s)" % (v.source, MAX_LIVE_SESSIONS, was))
+            except Exception:
+                pass
+        return s
 
     def playlist_for(self, source, protocol, mode="copy"):
         s = self.ensure(source, protocol, mode)
@@ -4198,6 +4564,13 @@ class StreamEngine(object):
                 "alive": s.alive(), "error": s.error,
                 "age": int(time.time() - s.started),
                 "codec": s.codec, "restarts": s.restarts,
+                "restart_budget": 2, "restart_decay_secs": RESTART_DECAY_SECS,
+                "secs_since_restart": (int(time.time() - s.last_restart_at)
+                                       if s.last_restart_at else None),
+                "overruns": s.overruns, "continuity_errors": s.continuity,
+                "socket_timeout_s": s.socket_timeout_us() // 1000000,
+                "stall_grace_s": s.stall_grace(),
+                "idle_s": int(time.time() - s.last_use),
                 "mode": s.mode, "escalated": s.escalated,
                 "rcvbuf": s.rcvbuf,
                 "log": list(s.log)[-6:],
@@ -4264,6 +4637,30 @@ def classify(url):
     if u.endswith(".ts") or "/ts" in u or u.startswith("http") and ".ts?" in u:
         return "mpegts"
     return "http"
+
+
+def session_protocol(source, label=""):
+    """The protocol a StreamSession will actually run with.
+
+    A6 (round 39) made the URL the fact and the caller's label a hint inside
+    StreamSession.__init__. R51-12 (external review, round 51) found the hint
+    still driving ONE decision outside it: StreamEngine.ensure()'s `live` flag,
+    which decides whether a dead session with no recorded error is replaced.
+    /stream/play takes proto from the query string, so a hand-crafted request
+    could keep a dead multicast session cached - the exact failure P4 was
+    written to remove, reachable from the side nobody derived. One function now
+    answers for both call sites, so the rule cannot drift again; for a source
+    that is not a network URL it returns the label unchanged, which is what the
+    session has always done.
+    """
+    s = norm_media_url(source or "")
+    if s.startswith(("udp://", "rtp://")):
+        return "udp"
+    if s.startswith("rtsp://"):
+        return "rtsp"
+    if re.match(r"https?://", s, re.I):
+        return classify(s)
+    return label
 
 
 def ts_url(rel):
@@ -4954,7 +5351,24 @@ class Handler(BaseHTTPRequestHandler):
                     "show_package": bool(ss.get("showPackage")),
                     "settings_keys": len(ss)}, {})
                 _sec("local_ip", detect_local_ip, "")
-                _sec("mac", lambda: SETTINGS.get("device_mac"), "")
+                _sec("mac", lambda: {
+                    # R51-9/R51-10: the value in use, what detection saw, which
+                    # strategy named the adapter, and whether a human overrode
+                    # it. "The MAC is wrong" is otherwise unanswerable from the
+                    # field, because the box reports one value and the adapter
+                    # list another with nothing connecting them.
+                    "in_use": SETTINGS.get("device_mac"),
+                    "detected": SETTINGS.get("device_mac_detected"),
+                    "manual_override": bool(SETTINGS.get("device_mac_manual")),
+                    "source": SETTINGS.get("device_mac_source") or "",
+                    "iface": NETWORK.get("iface", ""),
+                    "iface_kind": NETWORK.get("kind", ""),
+                    "ip": NETWORK.get("ip", ""),
+                    "adapters": [{"name": a.get("name"), "mac": a.get("mac"),
+                                  "kind": a.get("kind"), "up": a.get("up"),
+                                  "ips": a.get("ips") or []}
+                                 for a in (NETWORK.get("interfaces") or [])]},
+                    "")
                 _sec("ffmpeg", lambda: bool(find_ffmpeg()), False)
                 _sec("ffmpeg_fetch", ffmpeg_fetch_state, {})
                 _sec("streams", STREAMS.status, {})
@@ -4972,7 +5386,7 @@ class Handler(BaseHTTPRequestHandler):
                 # residential deployment (Pardik / Ronika Palace Kahak)
                 _sec("network", lambda: {k: NETWORK.get(k) for k in
                                          ("mac", "iface", "kind", "ip",
-                                          "wired")}, {})
+                                          "wired", "mac_source")}, {})
                 _sec("m3u", lambda: {k: v for k, v in
                                      m3u_public(load_m3u()).items()
                                      if k != "channels"}, {})
@@ -5005,11 +5419,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/network":
                 global NETWORK
                 NETWORK = detect_network()
-                mac = NETWORK.get("mac")
-                if mac and mac != "02:00:00:00:00:00":
-                    SETTINGS.d["device_mac"] = mac
+                # R51-10: the same override-respecting write as at startup. This
+                # route recomputes the identity synchronously, so it was the
+                # second place a technician's explicit MAC could be silently
+                # overwritten - one implementation, two call sites.
+                apply_detected_mac(SETTINGS.d, NETWORK.get("mac"))
                 SETTINGS.d["device_iface"] = NETWORK.get("iface", "")
                 SETTINGS.d["device_iface_kind"] = NETWORK.get("kind", "unknown")
+                SETTINGS.d["device_mac_source"] = NETWORK.get("mac_source", "")
                 SETTINGS.save()
                 return self._json({"ok": True, "network": NETWORK})
             if path == "/api/update/check":
@@ -5118,6 +5535,17 @@ class Handler(BaseHTTPRequestHandler):
             # the player's "needs FFmpeg" banner asks the backend to fetch the
             # static build in the background (Python TLS, not PowerShell).
             return self._json(ensure_ffmpeg("player banner"))
+        if u.path == "/api/stream/stop":
+            # R51-4: the page says "I am no longer watching this source" - VLC
+            # took it over, or the guest left the player. The scheme is checked
+            # even though the value is only used as a dictionary key, because an
+            # endpoint that accepts an arbitrary string as an identity is how
+            # round 49's confused-deputy findings started.
+            src = str((data or {}).get("src") or "")
+            if not playable_scheme(src):
+                return self._json({"ok": False, "error": "unplayable source"}, 400)
+            mode = str((data or {}).get("mode") or "copy")
+            return self._json(STREAMS.stop_source(src, mode))
         if u.path == "/api/vlc/ensure":
             # the decode-failure panel offers portable VLC as the recovery
             # path for streams MSE cannot decode (HEVC above all).

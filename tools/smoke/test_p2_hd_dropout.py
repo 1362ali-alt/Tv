@@ -122,9 +122,25 @@ def main():
 
         mod.MULTICAST["ever"] = True
         s = sess(mod, UDP, time.time())
-        check("already delivered media, then went quiet -> short 20s fuse "
-              "(a flaky hop must fail fast so the ladder can restart it)",
-              s.socket_timeout_us() == 20 * 1000000, s.socket_timeout_us())
+        # R51-1 (external review, round 51): the expectation below ENCODED the
+        # defect it was meant to prevent. It asserted a 20 s socket fuse for a
+        # multicast session that had already delivered media, reasoning that a
+        # flaky hop must fail fast - while stall_grace(), two methods further
+        # down this same file, gives that exact state MC_RESUME_GRACE=60 s, and
+        # P2's own comment explains why: killing ffmpeg drops the IGMP
+        # membership, and on this head-end a dropped group goes cold again for
+        # 45-60 s. The shorter fuse always fired first, so MC_RESUME_GRACE never
+        # reached ffmpeg and the watchdog's patience was dead code - a transient
+        # cable glitch still became a minute-long outage. The two leashes must
+        # agree; this now asserts that they do, which is the property worth
+        # pinning (a future edit to either constant breaks it).
+        check("already delivered media, then went quiet -> MC_RESUME_GRACE, the "
+              "SAME patience stall_grace() gives the watchdog (R51-1: it was 20s "
+              "here against 60s there, so ffmpeg died first and cooled the very "
+              "group the grace exists to hold)",
+              s.socket_timeout_us() == mod.MC_RESUME_GRACE * 1000000
+              and s.socket_timeout_us() // 1000000 == s.stall_grace(),
+              "%s us vs stall_grace %ss" % (s.socket_timeout_us(), s.stall_grace()))
 
         s = sess(mod, RTSP, None)
         check("unicast is never given the multicast grace",

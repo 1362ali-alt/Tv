@@ -43,8 +43,39 @@ import os
 import sys
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "..", "..", "windows_app", "app"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _find_app_dir(rels):
+    """The directory that holds iptv_backend.py, searched instead of assumed.
+
+    R51 (external review, item "تست‌ها"): this suite inserted exactly ONE
+    candidate, ../../windows_app/app, so inside a delivered bundle - where the
+    same file sits at app/iptv_backend.py - the import raised and the suite did
+    not run at all. That is worse than a failing test: the smoke run still
+    looked green while the assertions that protect the cold-group grace were
+    simply absent. The p1/p2/ws suites already search two layouts; this now
+    does the same, and walks up from the suite's own directory so it works
+    from a bundle root, from tools/smoke, and from the repository.
+    """
+    tried = []
+    d = _HERE
+    while True:
+        for rel in rels:
+            c = os.path.join(d, *rel)
+            tried.append(c)
+            if os.path.isfile(os.path.join(c, "iptv_backend.py")):
+                return c
+        nd = os.path.dirname(d)
+        if nd == d:
+            break
+        d = nd
+    raise SystemExit("cannot find iptv_backend.py; looked in:\n  %s"
+                     % "\n  ".join(tried))
+
+
+APP_DIR = _find_app_dir([("windows_app", "app"), ("app",), ("..", "app")])
+sys.path.insert(0, APP_DIR)
 
 import iptv_backend as B  # noqa: E402
 
@@ -199,9 +230,10 @@ check("ب‑۲: a non-multicast session is untouched by any of this",
 # ---------------------------------------------------------------------------
 # 4. the early-fail kill is really gone from the source, not just unreachable
 # ---------------------------------------------------------------------------
-src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
-                        "windows_app", "app", "iptv_backend.py"),
-           encoding="utf-8").read()
+# R51: read the source of the module THIS suite imported, not a second path
+# derived by hand. Two independent resolutions of the same file is how a
+# structural assertion ends up passing against a copy nobody is running.
+src = open(B.__file__, encoding="utf-8").read()
 check("no `time.time() - self.started > 10` kill threshold remains in check()",
       "- self.started > 10" not in src,
       "found" if "- self.started > 10" in src else "absent")

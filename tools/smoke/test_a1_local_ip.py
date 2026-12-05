@@ -42,8 +42,30 @@ import os
 import socket
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "..", "..", "windows_app", "app"))
+def _app_dir():
+    """Where iptv_backend.py lives - in the repo AND in a delivered bundle.
+
+    A suite that hard-codes ../../windows_app/app imports nothing inside a
+    bundle: tools/build_package.sh flattens tools/smoke/ into PARDIK-SOURCE/smoke
+    and the app into PARDIK-SOURCE/app, so the ImportError kills every assertion
+    in the file and the run reports nothing instead of failing honestly (the
+    defect test_b2_cold_group.py carried). Search upwards from this file for the
+    directory that actually holds it.
+    """
+    d = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(6):
+        for rel in (("windows_app", "app"), ("app",), ("..", "app")):
+            c = os.path.join(d, *rel)
+            if os.path.isfile(os.path.join(c, "iptv_backend.py")):
+                return c
+        nd = os.path.dirname(d)
+        if nd == d:
+            break
+        d = nd
+    raise SystemExit("cannot find app/iptv_backend.py; looked near %s" % __file__)
+
+
+sys.path.insert(0, _app_dir())
 
 import iptv_backend as B  # noqa: E402
 

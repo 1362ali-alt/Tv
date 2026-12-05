@@ -77,6 +77,7 @@ if [ "$MODE" = "source" ]; then
        tools/smoke/test_b4_fifo_unit.py tools/smoke/test_a1_local_ip.py \
        tools/smoke/test_b2_cold_group.py tools/smoke/test_b5_protocol_label.py \
        tools/smoke/test_d1_origin_gate.py tools/smoke/test_b6_playgen.js \
+       tools/smoke/test_r51_review.py \
        tools/smoke/package.json tools/smoke/package-lock.json \
        "$STAGE/PARDIK-SOURCE/smoke/" 2>/dev/null || true
     cat > "$STAGE/PARDIK-SOURCE/TESTING.txt" <<'TEOF'
