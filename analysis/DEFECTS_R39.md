@@ -2647,3 +2647,472 @@ bundles, 2.60 GB** (25 of them portables, 2.32 GB) that no release page referenc
 build from `0644956` through `694e3b1`. They are not broken links, they are unlinked
 history, and deleting them was not asked for, so they are reported with their size rather
 than removed.
+
+---
+
+## O. Round 51 — an external review of `889d37b`: four real defects behind "the HD channels drop out", one rejected with this register's own evidence
+
+A thirteen-item review of `889d37b` arrived with an explicit hypothesis: its items
+**#1–#4** together explain the field report *"the IRIB bouquet is good but the HD channels
+drop out"*, while **#5–#7** and its device checks are labelled hypotheses needing a
+`backend.log` plus an `/api/streams` capture from a night when HD actually dropped. The
+reviewer also named two test-harness complaints. The instruction that governed every
+decision below was the user's: **«مواظب باش که پخش را از دست ندهیم»** — nothing may be
+changed in a way that can interrupt a stream that is working.
+
+Everything was read against the code before being believed. Four items were real and are
+applied, one is real but was aimed at the wrong lever, one is **rejected as written using
+evidence this register already held**, two were applied in a narrower form than asked, and
+four are deliberately not applied because the evidence they need does not exist yet. Two
+further defects were found while verifying the review's own claims (NEW-a, NEW-b), and the
+harness turned out to carry, in nine suites, the exact defect one of them had been patched
+for a round earlier.
+
+`windows_app/app/iptv_backend.py` 262,602 B → **287,231 B**; `windows_app/app/web/app.js`
+200,142 B → **207,154 B**; new `tools/smoke/test_r51_review.py` **40,360 B / 833 lines**
+(md5 `a5983b45be8df88c0255f3b35bc026d2`). All figures at `cec709c`.
+
+### O1. Triage, in one table
+
+| # | claim | verdict | what was done |
+|---|---|---|---|
+| 1 / 8 | mid-playback udp `-timeout` is 20 s, so `MC_RESUME_GRACE=60` is unreachable and the IGMP membership dies with ffmpeg | **TRUE** | `socket_timeout_us()`; fuse == grace for mid-playback multicast (O2) |
+| 2 | `restarts < 2` is never given back | **TRUE** | `RESTART_DECAY_SECS=300`, decay needs time **and** fresh media (O3) |
+| 3 | a 15 s stall escalates straight into an automatic VLC hand-off | **TRUE** | two-stage watchdog, 15 s says it / 55 s escalates, udp only (O4) |
+| 4 | sessions pile up; the reaper only notices after 120 s | **TRUE**, both halves | `MAX_LIVE_SESSIONS=2`, `_evict_lru()`, `stop_source()`, `POST /api/stream/stop`, two page call sites (O5) |
+| 5 | the hls.js buffer is too small to ride out a gap | **partly TRUE, wrong lever** | `liveSyncDurationCount` 3 for udp; muxer window deliberately unchanged (O6) |
+| 6 | rename/delete lacks `FILE_SHARE_DELETE` | **needs field data** | not applied (O12) |
+| 7 | `+discardcorrupt` with `-c:v copy` | present; A/B question only | not applied, no field evidence either way (O12) |
+| 9 | the MAC comes from a different adapter than the reported IP | **TRUE** | `detect_interfaces()` carries `ips`; `detect_network()` picks the IP's owner; `mac_source` (O7) |
+| 10 | the APK caches the MAC, so lock it after registration | **REFUTED / rejected as written** | rejected with §"Not defects" evidence; an explicit override was added instead (O8) |
+| 11 | a sequential 3 s probe per machine IP | **deferred** (N4 / آ‑۴) | not applied (O12) |
+| 12 | `ensure()` still decides from the caller's label | **TRUE** | `session_protocol()`, one function for both call sites (O9) |
+| 13 | Host allowlist / DNS rebinding | **deferred by design** | not applied (O12) |
+| tests | `test_b2` has a path bug; `test_b4` has a failing case | b2 **TRUE** (already fixed), b4 **REFUTED** | b4 was failing only because `vendor/ffmpeg9` was missing; 17/0 once restored (O13) |
+| NEW-a | `is_mc` / `udp_bind_url()` test the raw url, so the single-slash form escapes both | **TRUE**, found while verifying #12 | both normalise first; measured against ffmpeg (O10) |
+| NEW-b | no loss counter survives a session | **TRUE** | overrun / continuity counters in `_drain()`, published in `status()` (O11) |
+
+### O2. #1 — the fuse was shorter than the grace written to protect it (applied)
+
+`stall_grace()` gave the watchdog three leashes: `MC_FIRST_GRACE=75` for a first multicast
+join, `MC_RESUME_GRACE=60` for a multicast session that had already played, and
+`STALL_SECS=12` otherwise. `socket_timeout_us()` — the `-timeout` ffmpeg is handed — gave
+`MC_FIRST_GRACE` for a patient first join and **20 s for everything else**.
+
+So for the state that matters most, a multicast channel that was playing and then went
+quiet, the two disagreed by a factor of three: ffmpeg's socket fuse expired at 20 s, ffmpeg
+exited, and the IGMP membership went with the process. On this head-end a dropped group
+goes cold again for **45–60 s** (the P3 captures), so a transient cable glitch became a
+minute-long outage — produced by the very leash P2 wrote to prevent it. P3's own comment
+says exactly this about `MC_FIRST_GRACE` (*"could never be reached, because the socket
+timeout killed the process first"*) and fixed the first join only. This is P3's argument,
+half-applied.
+
+Mid-playback multicast now returns `MC_RESUME_GRACE * 1e6`, so fuse and grace agree by
+construction and neither can pre-empt the other.
+
+What was **not** moved, because each asymmetry is load-bearing:
+
+* the first join keeps `MC_FIRST_GRACE`, still gated on `MULTICAST["ever"]`;
+* on a machine where no multicast has **ever** arrived, the pair stays **(20 s, 75 s)** —
+  fail fast, let the page's ladder decide, and the watchdog still names the failure at 75 s
+  rather than leaving a silent black screen;
+* unicast stays **(20 s, 12 s)**, where the watchdog is the *tighter* leash on purpose:
+  kill and restart fast on a finite or flaky http/rtsp source.
+
+That last pair is worth recording as a correction to this round's own reasoning. The first
+draft of `test_r51_review.py` asserted a general invariant, *"a session's fuse never exceeds
+its grace"*, and the live `/api/streams` rows refuted it immediately: `[(20, 12), (20, 75),
+(20, 12), (20, 12), (20, 12), (20, 12)]`. The invariant was invented, not measured, and it
+was wrong for unicast. It was replaced by the state table above — multicast
+`{(75,75), (20,75), (60,60)}`, unicast `{(20,12)}` — asserted both on constructed sessions
+and on live ones. A plausible-sounding rule that the data contradicts is still a
+plausible-sounding rule; the table is what the code actually promises.
+
+### O3. #2 — the restart budget was spent forever (applied)
+
+`check()` grants two automatic restarts and nothing ever returned them, so a channel that
+glitched twice at teatime had **no** automatic recovery for the rest of the evening: the
+third failure went straight to the error overlay and the VLC ladder. On a box nobody
+reboots, that is a permanent downgrade caused by two transient events.
+
+`RESTART_DECAY_SECS = 300` and `last_restart_at` now let the budget come back, and decay
+requires **both** conditions: 300 s since the last restart **and** `newest_media()` less
+than 30 s old. The second condition is the guard that matters — without it a source that
+fails every five minutes would decay its own budget in perpetuity and loop forever. The
+budget itself stays 2; `status()` publishes `restart_budget`, `restart_decay_secs` and
+`secs_since_restart` so a technician can see the state rather than infer it.
+
+### O4. #3 — a 15-second stall put two receivers on one group (applied)
+
+`video.onwaiting` armed a single 15 s watchdog whose handler called
+`showPlayerError(..., {stall: true})`, and the last act of that function is an **automatic**
+`handToVlc()`. Combined with O2's fix this is worse than it looks: ffmpeg was still a member
+of the group and now holds that membership for 60 s, so a 15 s gap opened a VLC window on
+top of the app while our own ffmpeg kept pulling the same feed. Two receivers on one HD
+multicast group is the condition `start()`'s own comment warns doubles the loss — on the
+exact channel the guest is trying to watch, at the exact moment the join was about to heal.
+
+The watchdog is now two stages, and only on `udp`:
+
+* **15 s** — `STALL_SAY_MS`, unchanged in length, because the field complaint it answers is
+  *"no picture and no error message at all"*. It passes `recovering: true`, which suppresses
+  **only the automatic hand-off**. The overlay still appears with its message, its retry
+  button and its VLC button, and the button still calls `handToVlc(true)`, so a guest who
+  does not want to wait is one press away from the same outcome.
+* **55 s** — `STALL_MC_ESCALATE_MS`, five seconds **inside** the backend's 60 s fuse, so the
+  page stops waiting at about the moment ffmpeg does instead of 45 s earlier. It re-checks
+  `video.paused && video.readyState >= 3` first and does nothing if the picture came back.
+
+Non-udp sources keep the single 15 s stage and still fail fast into the ladder: there is no
+cold group to wait for on a VOD or http feed, and slowing that down would be a regression
+paid for by nobody.
+
+Every site that disarms `_stallW` now also disarms `_stallW2` — six paired sites, plus one
+standalone `_stallW2` clear inside stage 1 before it re-arms — because a
+surviving stage-2 timer fires its hand-off while the guest is somewhere in the menus — the
+same class of defect P1 closed for `_playW`. The udp ordering **75 < 85 < 88**
+(`MC_FIRST_GRACE` < hls.js `manifestLoadingTimeOut` < the start watchdog) is untouched and
+asserted, as are both of its numbers.
+
+`test_p1_vlc_spawn.js` is the check that this did not open a second window: its
+five-trigger cascade still produces **exactly one** VLC window (`windows added by the
+5-trigger cascade: 1`, `ERRORS (0)`), because the `_vlcHanded` dedupe guard sits in
+`vlcHandoff()` and both stages funnel through it.
+
+### O5. #4 — nothing ever said "nobody is watching" (applied)
+
+`stopVideo()` tore down hls.js and the media element and told the backend nothing, so the
+ffmpeg process kept pulling the source until `_reaper()` noticed 120 s of no use. An evening
+of zapping accumulated processes, and the worst case was a VLC hand-off: VLC joins the same
+group natively, so for up to two minutes the box ran two receivers on one feed (O4's
+condition, reached from the other side).
+
+Backend, three pieces:
+
+* `MAX_LIVE_SESSIONS = 2` — the channel being watched plus one warm spare.
+* `_evict_lru(keep)` counts **alive** sessions only and evicts the least recently used,
+  never `keep`. A finished VOD session is left exactly as `_reaper()` leaves it, segments on
+  disk and playable. Victims are popped and marked `restarting` so neither `check()` nor the
+  watchdog can resurrect a process the engine chose to kill — and they are **returned**
+  rather than stopped, so `ensure()` calls `terminate()`+`wait()` (up to 3 s each) outside
+  the engine lock. Holding that lock across a dying process would let one zap block every
+  other request. `check()` keeps its single `self.stop()`, which `test_b2` asserts.
+* `stop_source(source, mode)` plus `POST /api/stream/stop`, which 400s on a non-playable
+  source (the N1 shape: this endpoint would otherwise be one more way to aim the backend at
+  an arbitrary string) and answers `{ok, stopped, was_alive, overruns, continuity_errors}`.
+  It matches the md5 key, then the other mode's key, then — last resort — the **normalised**
+  url, because a single-slash spelling from the page hashes differently (O10) and "no session
+  for that source" would leave precisely the double receiver this endpoint exists to prevent.
+  A lookup that can only match the same url cannot stop the wrong one, and a source with no
+  session touches nothing: asserted against a live unrelated session.
+
+Page, two call sites and one deliberate omission:
+
+* `vlcHandoff()` posts **after** its `if (!(r && r.ok)) return null;` gate only. A failed
+  hand-off keeps the session alive so the guest's retry is instant.
+* `stopVideo()` posts inside the `hideScreen !== false` gate that ب‌-۷ established for
+  `reportPlaying("")` — the block that runs **only** when the guest really left the player.
+* A **zap** posts nothing. `playItem` re-arms with `hideScreen === false`, so a just-watched
+  channel stays warm and going back to it is still instant; what bounds the spares is now the
+  engine's cap of 2 instead of a 120 s reaper. Both posts are fire-and-forget: if one is
+  lost, the reaper still collects the session exactly as before, so the failure mode of this
+  change is the old behaviour, not a stuck stream.
+
+### O6. #5 — a right diagnosis aimed at the wrong lever (applied narrowly)
+
+The review asked for a larger buffer. `maxBufferLength: 12` is not the lever that decides
+how much media sits in front of the playhead on a **live** stream — `liveSyncDurationCount`
+is: hls.js holds `count × targetDuration` between the playhead and the live edge, and that
+stored media is what carries a guest across a short gap in the feed. Against our own muxer
+settings (`-hls_time 2`, `-hls_list_size 6` = a 12 s window) the cushion is `2 × 2 = 4 s`.
+
+udp now gets `liveSyncDurationCount: 3` — **6 s of cushion for 2 s more latency behind
+live**, which is the trade the review named, and on a feed whose cold-group recovery costs
+45–60 s two more seconds of latency is cheap. `maxBufferLength: 20` for udp is **headroom,
+not a second gain**: with a 12 s playlist window the forward buffer cannot exceed what the
+window holds, so raising the cap alone changes nothing today; it is set so the cushion
+survives a future window change instead of being silently clipped at 12. Everything else
+keeps 2 and 12 — a cushion is for a source with a cold-group warm-up, not for VOD.
+
+The muxer window itself was **not** enlarged. A larger `-hls_list_size` would buy a larger
+cushion at the cost of more segments on a hotel PC's disk, and against a 45–60 s recovery a
+14 s cushion is not what stands between working and not — holding the join (O2) is.
+`liveMaxLatencyDurationCount: 6` stays, so latency behind live remains bounded.
+
+### O7. #9 — two different questions with two different answers (applied)
+
+The MAC came from the highest-ranked **UP wired** adapter while the IP came from
+`detect_local_ip()`, which asks the routing table about the **head-end**. On a two-NIC box
+those are different questions, and the 2026-11-30 field box was exactly that shape —
+`detect_local_ip()`'s own docstring records it: the blind wired adapter's address was
+reported while multicast flowed elsewhere. The platform keys the client record by MAC, so a
+MAC from an adapter carrying no IPTV traffic is an identity that does not describe the
+connection in use.
+
+`detect_interfaces()` now attaches the IPv4 addresses each adapter owns (`ips`; on Windows
+from `Get-NetIPAddress` in the same batch style as the adapter list, elsewhere from
+`SIOCGIFADDR` via the new `_iface_ipv4()`), and `detect_network()` takes the MAC, name and
+kind from the adapter that **owns the reported IP**. A loopback address owns nothing and is
+skipped, so the smoke environment and the field's mscore config (`streamMediaIp 127.0.0.1`)
+fall through to the old ranking rather than to a fabricated answer. The attachment is
+additive and best-effort: a failed lookup leaves `ips` empty and the ranking decides, so
+this can refine the answer, never remove one.
+
+`mac_source` names which of four strategies answered — `ip-owner`, `ranked-up`,
+`ranked-any`, `none` — because "the MAC is wrong" is only actionable if the box can say how
+it chose. Both `/api/diagnose` and `/api/config` publish it, plus `mac_detected` and
+`mac_manual` so a technician can tell *wrong adapter* from *human override*.
+
+Publishing it in **both** places was necessary, not decorative: `diagnose()` builds its own
+network dict and `/api/config` builds another, so the first edit landed in `/api/config` and
+the live `/api/diagnose` answer still had five keys. Two places answering one question is
+the same defect shape as #12, found by a test rather than by reading. `refresh_network()`
+also keeps the settings copy in step now; without that, the background refresh runs *after*
+`Settings.__init__` recorded the seeded fallback, so `device_mac_detected` and
+`device_mac_source` stayed at their boot-time values until somebody POSTed `/api/network`.
+Measured live after the fix: `network.mac_source = ip-owner`,
+`settings.device_mac_source = 'ip-owner'` (was `''`).
+
+### O8. #10 — rejected as written, with this register's own evidence
+
+The review asked for the MAC to be **locked** after the first successful registration, on
+the reading that the APK caches it in `SharedPreferences` — and its own author labelled that
+reading "probably cached", unable to confirm which overload runs.
+
+This repository does not have to guess. §"Not defects … MAC case" (lines 177–179) records
+what the decompiled source actually does: `IptvUtil.getEthMacAddress()` reads
+`/sys/class/net/eth0/address` and upper-cases 17 characters of it — **a fresh read per call,
+no cache**. Locking would therefore invent an identity divergence from the APK this port
+mirrors, resting on a premise its own author flagged as unverified. **Rejected as written.**
+
+What is real underneath it is the need to override a wrong automatic answer, which is what
+#9 shows can happen. So detection still runs on every start (APK-faithful), what it produced
+is always kept for diagnosis, and one explicit flag — `device_mac_manual`, set by whoever
+POSTs `/api/settings` with a MAC they mean — is the only thing that stops a later detection
+overwriting it. `apply_detected_mac()` implements that once and is called from both places
+that detect (`Settings.__init__` and `/api/network`), so there is no second copy of the rule
+to drift. `mac_is_real()` rejects Android's own `02:00:00:00:00:00` placeholder, and a
+manual flag holding garbage does **not** win — detection answers instead of registering a
+non-MAC identity. No hidden lock: `/api/diagnose` shows the value in use, the value
+detected, and the strategy that named the adapter.
+
+### O9. #12 — the last decision still driven by a label (applied)
+
+A6 made the URL the fact and the caller's label a hint **inside** `StreamSession.__init__`.
+One decision outside it still used the label: `StreamEngine.ensure()`'s `live` flag, which
+decides whether a dead session with no recorded error is replaced. `/stream/play` takes
+`proto` from the query string, so a hand-crafted request could keep a dead multicast session
+cached — the exact failure P4 was written to remove, reachable from the side nobody derived.
+
+`session_protocol(source, label)` now answers for both call sites, so the rule cannot drift
+again: `udp://`/`rtp://` → `udp`, `rtsp://` → `rtsp`, `http(s)://` → `classify()` (which
+never returns `udp` or `rtsp`, so a label cannot select udp/rtsp ffmpeg options for an http
+input — ب‑۵'s failure mode, closed from this side too), and a non-network source keeps the
+label unchanged, which is what the session has always done. Asserted with a dead session
+labelled `http` on a `udp://` url: `ensure()` replaces it and the replacement runs as `udp`.
+
+### O10. NEW-a — the single-slash form was invisible to two gates (applied, measured)
+
+Found while verifying #12. The field head-end sends `udp:/@224.3.0.3:10003` — **one** slash,
+the reason `norm_media_url()` exists. Two gates tested the **raw** string:
+
+* `StreamSession.is_mc` / the protocol derivation, so that channel was not treated as
+  multicast for the leash decisions above;
+* `udp_bind_url()`, which returned early and therefore never pinned the channel to the
+  probe-proven interface. ffmpeg then joins on the **default** interface, which on a box with
+  a VPN adapter is the tunnel and the building's multicast never arrives — this function's
+  own docstring, describing the failure it was written to prevent, on the one spelling it
+  could not see.
+
+Both normalise first, and `start()`'s neighbour-skip compares normalised urls so a channel is
+not probed twice as its own neighbour. `norm_media_url()` deliberately keeps the `@`: it
+rewrites the scheme's slashes only, and the `@` is ffmpeg's own "join with no local address
+preference" spelling, not something to strip.
+
+Because this changes what ffmpeg is handed on a channel that currently *does* play in the
+field, it was measured rather than reasoned about. ffmpeg 9.0.2, `-loglevel debug`, sandbox
+with no multicast — so every variant ends in `Input/output error` and the question is which
+ones **reach the udp protocol** at all:
+
+| url given to `-i` | result |
+|---|---|
+| `udp:/@224.3.0.3:10003` | `[udp @]` … `end receive buffer size reported is 425984` |
+| `udp://@224.3.0.3:10003` | identical |
+| `udp://@224.3.0.3:10003?localaddr=127.0.0.1` | identical — **the new case** |
+| `udp://224.3.0.3:10003?localaddr=127.0.0.1` | identical — the field's working form |
+| `udp://224.3.0.3:10003?localaddr=999.1.1.1` | **different**: no `[udp @]` line at all |
+
+The last row is the control that makes the other four mean something: an unusable `localaddr`
+dies *before* the socket is opened, so the option is genuinely read, and pinning the `@`
+spelling behaves exactly like pinning the plain one. This fix cannot cost that channel its
+picture. The measurement is recorded in `udp_bind_url()`'s comment, where the next reader
+will look for it.
+
+### O11. NEW-b — no counter survived a session (applied)
+
+"HD drops out" could not be told apart from "the OS capped the socket buffer" after the fact:
+`rcvbuf_note()` names the cap only in the failure string, and nothing counted loss while a
+session lived. `_drain()` now counts `circular buffer overrun` lines and TS
+continuity/DTS-error lines, and `status()` publishes `overruns`, `continuity_errors`,
+`socket_timeout_s`, `stall_grace_s`, `restart_budget`, `restart_decay_secs`,
+`secs_since_restart` and `idle_s` beside the fields the overlay already read. This is the
+capture the review's #5–#7 asked for, made possible: an `/api/streams` dump from a night when
+HD dropped now says whether the feed was overrunning our socket, losing continuity, or
+simply not arriving.
+
+### O12. Not applied — and why guessing is the actual risk
+
+* **#6, `FILE_SHARE_DELETE` on rename/delete.** Plausible on Windows and unfalsifiable here:
+  the sandbox is Linux, and no field log shows a rename failing. Changing the delete/rotate
+  path on a guess risks `backend.log` rotation — the only forensic trail a headless install
+  leaves.
+* **#7, `+discardcorrupt` with `-c:v copy`.** The flag is present - `-fflags
+  "+genpts+discardcorrupt"` at line 4012 of `iptv_backend.py` at `cec709c`. Whether it
+  helps or hides is an A/B question that needs two nights of the same channel;
+  removing it now would be a guess in the other direction.
+* **#11, a sequential 3 s probe per machine IP.** This is N4 / آ‑۴: `schedule_multicast_probe`
+  (line 3385 at `cec709c`) with its 120 s reuse window (3404) and `mcast_ifaces` (3442), the
+  3 s per-group read being `_multicast_probe(url, secs=3.0)` (3518). An in-flight guard was
+  already declined for lack of field captures, and nothing this round produced one.
+* **#13, Host allowlist / DNS-rebinding hardening.** Deferred by design and unchanged: the
+  listener is loopback-pinned by `launch.ps1:330`, and a wrong Host check takes the whole app
+  down — a self-inflicted outage as the price of a hardening nobody has observed a need for.
+
+The review labelled #5–#7 and its device checks as hypotheses. Treating a hypothesis as a
+defect is how a reliability fix becomes an outage, so each of these waits for the capture
+O11 now makes possible.
+
+### O13. The harness carried the defect it had been patched for (applied)
+
+The review's two harness complaints were checked first, because a suite that cannot run makes
+every other claim in this section unverifiable.
+
+* **`test_b2`'s path bug — TRUE**, and already fixed earlier this round (`_find_app_dir`,
+  searching `[("windows_app","app"), ("app",), ("..","app")]` from `__file__`): 35/0 in the
+  repository and in a simulated bundle layout.
+* **`test_b4`'s failing case — REFUTED.** It failed with `error='ffmpeg-missing'` because
+  `vendor/ffmpeg9` and `.ffbin/ffmpeg` are gitignored symlinks that a re-clone deletes, not
+  because of an assertion. Restored from `imageio-ffmpeg`: **17/0**. The claim that the test
+  had a bug was wrong; the environment did.
+
+Generalising b2's fix found the same defect in **nine more suites** — a1, b4, b5, d1, e1, e2,
+m2, m4, n1 — all of which did `sys.path.insert(0, …/windows_app/app)` (via `ROOT = HERE/../..`
+or inline). Inside a delivered bundle that path does not exist: `build_package.sh` flattens
+`tools/smoke/` into `PARDIK-SOURCE/smoke/` and the app into `PARDIK-SOURCE/app/`, so `ROOT`
+lands on the directory *above* the bundle root. The ImportError killed every assertion in the
+file, and a harness that reports nothing looks less alarming than one that fails. Each now
+searches upwards from `__file__` for the directory holding `iptv_backend.py`; `test_m4` finds
+`mock_iptv_server.py` the same way (in a bundle it sits beside `smoke/`, not under `tools/`).
+
+Verified by building the layout rather than by inspection: `PARDIK-SOURCE/{app,smoke,
+mock_iptv_server.py}` copied exactly as `build_package.sh` does, then all fourteen python
+suites run from `PARDIK-SOURCE/smoke/` — **all green**, including the nine that previously
+imported nothing. Two suites reported one skip each on the *first* bundle run (b5 51/0/1, e2
+9/0/1) and full counts on the second (56/0/0, 15/0/0): `test_e2` needs
+`mock_media/safe.ts`, which the mock generates on first run — the behaviour
+`build_package.sh`'s own comment documents — and m4's spawn of the mock inside the bundle
+creates it. Honest, reported, self-healing; not a silent gap.
+
+`build_package.sh` now ships `test_r51_review.py` in the SOURCE bundle, per G13: a bundle
+whose purpose is review carries the tests that pin its claims.
+
+`test_p2_hd_dropout.py`'s mid-stream expectation was stale in the *opposite* direction — it
+asserted the 20 s fuse O2 removes, so the fix made a correct test fail. Rewritten to assert
+`socket_timeout_us() == MC_RESUME_GRACE * 1e6` **and** that this equals `stall_grace()`.
+
+### O14. Invariants this round created — do not undo them silently
+
+1. For **mid-playback multicast**, `socket_timeout_us() // 1e6 == stall_grace()`. Any change
+   to either must keep them equal, or ffmpeg and the watchdog start racing again (O2).
+2. `MC_FIRST_GRACE=75`, `MC_RESUME_GRACE=60`, `STALL_SECS_MC=25`, `STALL_SECS=12` and the
+   ordering `STALL_SECS < MC_RESUME_GRACE < MC_FIRST_GRACE` are unchanged, as is the udp
+   triple **75 < 85 < 88**.
+3. The `(20, 75)` first-join-on-a-machine-that-never-saw-multicast pair and the `(20, 12)`
+   unicast pair are **intended asymmetries**. Do not "fix" them into equality (O2).
+4. Restart decay requires time **and** fresh media. Dropping either condition creates an
+   endless restart loop (O3).
+5. The stall watchdog's stage 1 passes `recovering: true`, and `showPlayerError` derives
+   `stall` as `!!(opts.stall) && !(opts.recovering)`. Stage 1 must keep the overlay, its retry
+   button and its `handToVlc(true)` button; only the *automatic* hand-off is suppressed (O4).
+6. `STALL_MC_ESCALATE_MS` (55 s) must stay below `MC_RESUME_GRACE * 1000` (60 s) (O4).
+7. Every site that clears `_stallW` also clears `_stallW2` — six paired sites today, and the
+   test checks the pairing positionally rather than by count, so adding a seventh site without
+   its partner fails (O4).
+8. `_evict_lru()` counts and evicts **alive** sessions only, never `keep`, marks victims
+   `restarting`, and **returns** them; `ensure()` stops them outside the lock. `check()` still
+   contains exactly one `self.stop()` (`test_b2` asserts it) (O5).
+9. The page posts `/api/stream/stop` from exactly two places — after `vlcHandoff`'s success
+   gate, and inside `stopVideo`'s `hideScreen !== false` gate. A zap must not post (O5).
+10. `session_protocol()` is the single source for both `ensure()`'s `live` flag and the
+    session's own protocol. Do not re-derive either from the caller's label (O9).
+11. `is_mc`, the protocol derivation, `udp_bind_url()` and the neighbour-skip all compare
+    **normalised** urls (O10).
+12. `apply_detected_mac()` is the one implementation of the override rule, called from both
+    detecting sites. `mac_is_real()` rejects `02:00:00:00:00:00`, and a garbage manual value
+    never wins (O8).
+13. `diagnose()` and `/api/config` both publish `mac_source`; if a third network dict appears,
+    it publishes it too (O7).
+14. `POST /api/stream/stop` 400s on a non-playable source before reaching the engine (O5).
+
+### O15. Verification
+
+New `tools/smoke/test_r51_review.py` (833 lines): **132 assertions, 0 failures** — 129 when
+the mock head-end cannot create a session for the end-to-end block, 132 when it can; both runs
+report 0 failures and 0 skips. It pins the leash state table on constructed *and* live
+sessions, decay needing both conditions, `session_protocol()` against a hostile label,
+`ensure()`'s replacement of a mislabelled dead session, the cap's LRU / alive-only /
+never-the-watched-one / stop-outside-the-lock semantics, `stop_source()` across both fallbacks
+and its refusal to touch an unrelated live session, `udp_bind_url()`'s four pinning rules, the
+MAC override and the `ip-owner` pick (with `detect_interfaces`/`detect_local_ip` stubbed to a
+two-NIC box), the live HTTP route end to end, `/api/config` against `/api/diagnose`, and the
+page half read structurally — both stage timings and their ordering against 60 s and 88 s, the
+`recovering` gate, the disarm pairing (checked positionally: for every
+`clearTimeout(S._stallW);` in the page a `clearTimeout(S._stallW2)` must follow within 80
+characters, so a seventh site without its partner fails), the cushion values, the untouched 85/88 numbers, and
+that the hand-off posts only after its success gate while a zap posts nothing.
+
+Full regression at `cec709c`, with a live backend on `:8799` and the mock head-end on `:8030`:
+
+| suite | result | suite | result |
+|---|---|---|---|
+| a1 | 21 / 0 | n1 | 39 / 0 |
+| b2 | 35 / 0 | p1 | 29 / 0 |
+| b4 | 17 / 0 | p2 | 21 / 0 |
+| b5 | 56 / 0 (0 skipped) | p3 | 7 / 0 |
+| d1 | 21 / 0 | p4 | 11 / 0 |
+| e1 | 9 / 0 | **r51** | **132 / 0** |
+| e2 | 15 / 0 (0 skipped) | ws | 58 / 0 |
+| h7 | `=== H7 PASS ===` | m2 | 21 / 0 |
+| m4 | 19 / 0 | — | ~511 assertions total |
+
+JS: `test_picker.js` `ALL ROUND-39 TESTS PASS`, `test_h8_ended.js` `=== H8 PASS ===`,
+`test_p1_vlc_spawn.js` `ERRORS (0)` with one VLC window for the five-trigger cascade,
+`test_slim_boot.js` `ALL PASS`, `test_ad.js` rc=0. `smoke.js`: **`=== ERRORS (0) ===`** in
+residential with the 10 documented hotel-only skips, and **`=== ERRORS (0) ===` with 0 skips**
+under `IPTV_MODE=hotel` (8 tiles, hotel menu, every hotel-only surface asserted). `py_compile`
+and `pyflakes` clean on the backend; `node --check` clean on the page; `bash -n` clean on
+`build_package.sh`.
+
+One environment artefact recorded so it is not mistaken for a defect: while `smoke.js` drives
+the page, the single-threaded mock head-end times out on the backend's polling
+(`<urlopen error timed out>` for GetClient/GetSettings/UpdateClient over ~70 s) and the page
+recovers on its own retry. It appears in the logs of **both** backends during their respective
+`smoke.js` runs, and both runs still report `ERRORS (0)`. It is the mock, not the product.
+
+### O16. Not done
+
+* **#6, #7, #11, #13** — O12; each needs field data or is deferred by design.
+* **The published bundles do not contain this round.** The five Drive bundles and all three
+  release pages describe `889d37b` (hotel `73700d1`, archive `a9ac72a`); the fixes above are
+  at `cec709c`. Rebuilding and republishing is a separate delivery step, and until it happens
+  a field box running the published PORTABLE still has the 20 s fuse. Stated rather than left
+  to be discovered.
+* **The 48 orphaned Drive bundles (2.60 GB)** — measured in §N15, still awaiting the user's
+  word; not deleted.
+* Carried forward unchanged: ب‑۳'s session cap (now partly answered by `MAX_LIVE_SESSIONS`,
+  but the HTTP-handler concurrency question stands), the ffmpeg 4.2.2 `fifo_size` unit on the
+  field build, the registry proxy reaching ffmpeg's environment, no size cap on `http_get()`'s
+  `r.read()`, `playlist_for()` blocking up to 80 s, R36's head-end `protocol=mscore` with
+  `127.0.0.1:8261`, the round-46 field question (P2-A vs P4), the Tier B VLC prune (~30 MB),
+  slim's on-demand VLC fetch still unexercised, and ج‑۲ report-only.
