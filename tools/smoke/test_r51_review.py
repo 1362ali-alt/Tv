@@ -285,7 +285,7 @@ check("NEW-b: /api/streams now carries the decay settings a technician needs",
       all(k in fields for k in ("restart_budget", "restart_decay_secs",
                                 "secs_since_restart", "overruns",
                                 "continuity_errors", "socket_timeout_s",
-                                "stall_grace_s", "idle_s")),
+                                "stall_grace_s", "idle_s", "bytes_in")),
       sorted(fields))
 B.STREAMS.sessions.pop(probe.key, None)
 check("NEW-b: restart_budget is still 2 - decay gives the budget back, it does "
@@ -437,6 +437,9 @@ check("stop_source reports whether ffmpeg was still alive (a technician's "
       "first question about a dropout)", "was_alive" in r, r)
 check("stop_source reports the loss counters that survived the session",
       "overruns" in r and "continuity_errors" in r, r)
+check("R52: stop_source also hands the page the byte counter and the session "
+      "age - the two numbers the guest-facing upstream verdict is built from",
+      "bytes_in" in r and "age_s" in r, r)
 check("stop_source terminates the process", v.proc.terminated == 1,
       v.proc.terminated)
 check("stop_source pops it, so /api/streams no longer lists a receiver nobody "
@@ -562,6 +565,16 @@ check("#9 every detected adapter carries the IPv4 addresses it owns (additive "
 
 print("\n== part 6: the POST /api/stream/stop route exists and is gated ==")
 src_txt = open(BACKEND, encoding="utf-8").read()
+check("R52: the death note names bytes_in/overruns/continuity, so ONE log "
+      "line separates dead-group from damaged-feed from decode-death",
+      "dead (exit %s) bytes_in=%d" in src_txt, src_txt.count("bytes_in=%d"))
+check("R52: the hand-off route logs WHICH trigger asked for VLC - eight page "
+      "triggers, and the 2026-12-05 field could not tell them apart",
+      "vlc hand-off requested: trigger=%s" in src_txt)
+check("R52: bytes_in is counted from the HLS dir (ffmpeg's stdout is DEVNULL) "
+      "and the seen-set makes it cumulative across segment deletion",
+      "self._seg_seen" in src_txt
+      and "self.bytes_in += os.path.getsize" in src_txt)
 check("POST /api/stream/stop is routed", '"/api/stream/stop"' in src_txt)
 check("the route rejects a non-playable source with 400, not 500 (N1's shape: "
       "this endpoint would otherwise be another way to aim the backend at an "
@@ -805,9 +818,28 @@ check("#4 the hand-off tells the backend to stop the ffmpeg session ...",
 check("#4 ... only AFTER the success gate, so a failed hand-off keeps the "
       "session alive for an instant retry", post_at > ok_guard,
       "guard@%d post@%d" % (ok_guard, post_at))
+ff_seg = vh[post_at:vh.index("S.hls.destroy()", post_at)]
 check("#4 the hand-off POST is fire-and-forget (a lost POST still leaves the "
       "120 s reaper in charge, exactly as before)",
-      ".catch(() => {})" in vh[post_at:post_at + 200])
+      ".catch(() => {})" in ff_seg)
+check("R52: the hand-off names its trigger in the POST body, so the backend "
+      "log can tell an automatic MSE death from a pressed button",
+      "function vlcHandoff(url, title, force, trigger)" in js
+      and "trigger: trigger || \"\"" in vh)
+check("R52: after a SUCCESSFUL hand-off the page reads the dead session's own "
+      "measurement back from the stop response",
+      "typeof rs.bytes_in !== \"number\"" in ff_seg)
+check("R52: zero bytes on a udp source speaks the head-end verdict to the "
+      "GUEST, not only to the log - VLC's empty cone is the same fact",
+      "upstream_dead" in ff_seg and "classify(src) !== \"udp\"" in ff_seg)
+check("R52: the opposite verdict is spoken too - bytes arrived and the "
+      "browser's codec was the limit, so VLC should picture",
+      "upstream_alive_codec" in ff_seg)
+check("R52: no anonymous hand-off left - every call site names its trigger",
+      js.count("handToVlc(true, \"") + js.count("handToVlc(false, \"") >= 3
+      and "auto_mse_death" in js and "setting_upfront" in js
+      and "resident_installed_vlc" in js and "panel_auto_stall_decode" in js
+      and "error_panel_button" in js)
 
 sv = js[js.index("function stopVideo("):]
 sv = sv[:sv.index("\nfunction pollEpg(")]
@@ -829,5 +861,7 @@ if FAIL:
         print("  failed: %s" % f)
     sys.exit(1)
 print("R51: the review's items #1 #2 #3 #4 #5 #9 #12 (+ NEW-a, NEW-b) are "
-      "fixed, and no measured grace moved.")
+      "fixed, and no measured grace moved. R52: the byte counter, the "
+      "trigger-named hand-off and the guest-facing upstream verdict are "
+      "pinned.")
 sys.exit(0)

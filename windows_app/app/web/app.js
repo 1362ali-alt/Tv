@@ -2322,7 +2322,8 @@ async function playItem(item, opts) {
        on every live selection, not a recovery, so the once-per-channel guard
        must not swallow a deliberate re-select of the same channel. The backend
        replaces the previous window instead of adding one. */
-    const r = await vlcHandoff(src, item.name || "", true);
+    const r = await vlcHandoff(src, item.name || "", true,
+                               "setting_upfront");
     /* ب‌-۶ guard 3/3: a hand-off that completes after a newer zap must not take
        the picture away from it - and its toast would name the wrong channel. */
     if (playStale(gen)) return;
@@ -2400,7 +2401,7 @@ async function playItem(item, opts) {
     vlcBtn.hidden = !S.config.vlc_installed;
     /* P1: a deliberate press - force past the once-per-channel guard, which
        exists to stop the AUTOMATIC paths repeating themselves. */
-    vlcBtn.onclick = () => handToVlc(true);
+    vlcBtn.onclick = () => handToVlc(true, "error_panel_button");
   }
   try {
     if (useHls) {
@@ -2601,7 +2602,8 @@ async function showPlayerError(extra, opts) {
        it through the shared funnel: the guard now applies here too, and the
        internal player is torn down on success so no further trigger can fire
        from a stream VLC already owns. */
-    const r = await vlcHandoff(S.playerCtx.origSrc, nm(S.playerCtx.item) || "");
+    const r = await vlcHandoff(S.playerCtx.origSrc, nm(S.playerCtx.item) || "",
+                               false, "auto_mse_death");
     if (r && (r.ok || r.skipped)) {
       $("#player-loading").style.display = "none"; stopLoadAnim();
       if (r.ok) toast(t("external_player_on",
@@ -2810,7 +2812,7 @@ async function showPlayerError(extra, opts) {
      guard here BEFORE calling it would make the funnel see its own guard and
      skip the request - this path would never hand off again, silently. */
   if ((hevc || decodeFail || stall) && S.config.vlc_installed) {
-    handToVlc();
+    handToVlc(false, "panel_auto_stall_decode");
   }
   try {
     apiPost("/api/player_report", { text: lines.join(" | ") + (extra ? " | " + extra : "") });
@@ -2858,14 +2860,15 @@ async function runUpdate() {
    error-panel button and the post-install retry - and must always get through.
    Returns null (not installed / refused) or {skipped:true} (guard) or the ok
    result, so callers never toast "install VLC" for a request they never made. */
-function vlcHandoff(url, title, force) {
+function vlcHandoff(url, title, force, trigger) {
   const src = url || (S.playerCtx || {}).origSrc;
   if (!src) return Promise.resolve(null);
   S._vlcHanded = S._vlcHanded || {};
   const key = String((((S.playerCtx || {}).item) || {}).id ?? "");
   if (!force && key && S._vlcHanded[key]) return Promise.resolve({ skipped: true });
   return apiPost("/api/external_player",
-                 { url: src, title: title || "", force: !!force })
+                 { url: src, title: title || "", force: !!force,
+                   trigger: trigger || "" })
     .then(r => {
       if (!(r && r.ok)) return null;
       if (key) S._vlcHanded[key] = true;
@@ -2885,7 +2888,34 @@ function vlcHandoff(url, title, force) {
       try {
         apiPost("/api/stream/stop",
                 { src: src, mode: (S.playerCtx || {}).mode || "copy" })
-          .catch(() => {});
+          .then(rs => {
+            /* R52: the stop response carries the dead session's own
+               measurement, and the 2026-12-05 field is exactly why it must
+               reach the GUEST and not only the log: Persiana Sport, Afagh
+               and a few IRIB sub-channels cut out, VLC opened on the same
+               group and showed its cone - and nothing on the screen said
+               the one thing the measurement proves. bytes_in 0 on a udp
+               source means our ffmpeg sat on that group and received
+               nothing, so the head-end is not transmitting this channel (or
+               the path drops it): VLC's empty window is the SAME fact seen
+               from outside our stack, not a second failure. bytes_in > 0 on
+               an automatic MSE-death hand-off is the opposite verdict - the
+               feed arrives and the browser's codec was the limit, so VLC
+               should picture. */
+            if (!rs || typeof rs.bytes_in !== "number") return;
+            if (classify(src) !== "udp") return;
+            if (rs.bytes_in === 0) {
+              toast(t("upstream_dead",
+                "گیرندهٔ ما در " + (rs.age_s || 0) + " ثانیه حتی یک بایت از " +
+                "این گروه مولتی‌کست نگرفت. اگر VLC هم تصویر ندارد، یعنی " +
+                "هداند این کانال را ارسال نمی‌کند یا مسیر شبکه آن را حذف " +
+                "می‌کند - نه اینکه برنامه خراب باشد."));
+            } else if ((trigger || "") === "auto_mse_death") {
+              toast(t("upstream_alive_codec",
+                "گیرندهٔ ما " + rs.bytes_in + " بایت از این گروه خواند؛ کدک " +
+                "مرورگر آن را باز نکرد. VLC باید تصویر بدهد."));
+            }
+          }).catch(() => {});
       } catch (e) {}
       try { if (S.hls) { S.hls.destroy(); S.hls = null; } } catch (e) {}
       try {
@@ -2899,9 +2929,10 @@ function vlcHandoff(url, title, force) {
     }).catch(() => null);
 }
 
-function handToVlc(force) {
+function handToVlc(force, trigger) {
   return vlcHandoff((S.playerCtx || {}).origSrc,
-                    ((S.playerCtx || {}).item || {}).name || "", force)
+                    ((S.playerCtx || {}).item || {}).name || "", force,
+                    trigger || "overlay_button")
     .then(r => {
       if (r && r.ok) {
         toast(t("external_player_on", "پخش به پخش‌کنندهٔ خارجی سپرده شد") + " (VLC)");
@@ -2931,7 +2962,7 @@ function healVlc(item) {
       S.vlc = true;
       S.vlcTried = false;
       toast(t("vlc_ready", "VLC آماده شد؛ پخش به آن سپرده می‌شود."));
-      handToVlc(true);   // P1: the resident just installed VLC on purpose
+      handToVlc(true, "resident_installed_vlc");   // P1: the resident just installed VLC on purpose
     } else if (tries >= 150) {
       clearInterval(poll);
       if (instBtn) instBtn.disabled = false;

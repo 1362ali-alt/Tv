@@ -3815,6 +3815,18 @@ class StreamSession(object):
         # instead of arguing about them.
         self.overruns = 0
         self.continuity = 0
+        # R52: cumulative MEDIA bytes this session delivered, counted from the
+        # HLS directory because ffmpeg's stdout is DEVNULL - the directory IS
+        # the byte counter. It is the one number that separates the three
+        # field cases that look identical on a black screen: 0 = the head-end
+        # sends nothing for this group (or the path drops it), >0 with
+        # continuity_errors = the feed arrives damaged, >0 clean = the feed is
+        # fine and the death was a decode/MSE question whose answer is VLC.
+        # overruns/continuity come from stderr text and are both 0 in the
+        # first AND the third case, which is exactly why the 2026-12-05 field
+        # capture could not settle Persiana Sport / Afagh / IRIB sub-channels.
+        self.bytes_in = 0
+        self._seg_seen = set()
         self.first_media = None     # set once the playlist first appears
         self.announced = False      # P3: the death note is written once
         self.rcvbuf = None          # P2: {"want":N,"got":M} if the OS capped us
@@ -4239,8 +4251,10 @@ class StreamSession(object):
                 # measuring the start-up latency below. Announce once.
                 if not self.announced:
                     self.announced = True
-                    CONNECTION.note("stream %s: dead (exit %s) - %s"
-                                    % (self.key, rc,
+                    CONNECTION.note("stream %s: dead (exit %s) bytes_in=%d "
+                                    "overruns=%d continuity=%d - %s"
+                                    % (self.key, rc, self.bytes_in,
+                                       self.overruns, self.continuity,
                                        self.error or "no restart left"))
         elif self.alive():
             # field 2026-11-30: a cold multicast group on this head-end can
@@ -4252,6 +4266,24 @@ class StreamSession(object):
             # mid-stream leash.
             if self.first_media is None and os.path.exists(self.playlist):
                 self.first_media = time.time()
+            # R52: count each segment file once, the first check() that sees
+            # it. ffmpeg deletes segments outside the sliding window, so a
+            # directory-size snapshot would forget them; the seen-set makes
+            # bytes_in cumulative for the whole session. A segment still
+            # being written can be counted a little short - harmless, because
+            # the verdict this serves is zero versus non-zero.
+            try:
+                for fn in os.listdir(self.dir):
+                    if fn in self._seg_seen or not fn.endswith(".ts"):
+                        continue
+                    self._seg_seen.add(fn)
+                    try:
+                        self.bytes_in += os.path.getsize(
+                            os.path.join(self.dir, fn))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
                 if self.is_mc:
                     # P3 (round 46): a SECOND, independent source of truth for
                     # "this machine does receive multicast". The channel-list
@@ -4448,10 +4480,14 @@ class StreamEngine(object):
         s.restarting = True
         s.stop()
         CONNECTION.note("stream %s: stopped on the page's request (VLC owns it "
-                        "or the guest left) - alive=%s overruns=%d continuity=%d"
-                        % (source, was_alive, s.overruns, s.continuity))
+                        "or the guest left) - alive=%s bytes_in=%d overruns=%d "
+                        "continuity=%d age=%.0fs"
+                        % (source, was_alive, s.bytes_in, s.overruns,
+                           s.continuity, time.time() - s.started))
         return {"ok": True, "stopped": 1, "was_alive": was_alive,
-                "overruns": s.overruns, "continuity_errors": s.continuity}
+                "overruns": s.overruns, "continuity_errors": s.continuity,
+                "bytes_in": s.bytes_in,
+                "age_s": int(time.time() - s.started)}
 
     def key_for(self, source, mode="copy"):
         return hashlib.md5((source + ("|t" if mode == "transcode" else "")
@@ -4568,6 +4604,7 @@ class StreamEngine(object):
                 "secs_since_restart": (int(time.time() - s.last_restart_at)
                                        if s.last_restart_at else None),
                 "overruns": s.overruns, "continuity_errors": s.continuity,
+                "bytes_in": s.bytes_in,
                 "socket_timeout_s": s.socket_timeout_us() // 1000000,
                 "stall_grace_s": s.stall_grace(),
                 "idle_s": int(time.time() - s.last_use),
@@ -5685,6 +5722,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json({"ok": False, "error": str(e)})
         if u.path == "/api/external_player":
+            # R52: eight page triggers reach this route and until now the log
+            # could not say WHICH one opened a VLC window - the 2026-12-05
+            # field saw "it cuts and VLC runs" with no way to tell an
+            # automatic MSE-death hand-off from a pressed button. The page
+            # now names its trigger in the body.
+            CONNECTION.note("vlc hand-off requested: trigger=%s force=%s "
+                            "url=%.80r"
+                            % (str(data.get("trigger") or "?"),
+                               bool(data.get("force")),
+                               data.get("url") or ""))
             return self._json(play_with_vlc(data.get("url") or "",
                                             data.get("title") or "",
                                             force=bool(data.get("force"))))
