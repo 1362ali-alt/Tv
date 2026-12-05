@@ -2576,3 +2576,74 @@ the index cannot see untracked new work.
   have different fixes and only a field capture can separate them.
 * Tier B's VLC plugin prune (~30 MB) and the slim bundle's on-demand VLC fetch
   remain unapplied and unexercised in-sandbox respectively.
+
+### N15. The delivery audit — five dead links nobody could have found by testing the app
+
+Everything above is about the program. This item is about **handing it over**, and it was
+found only by auditing the delivery instead of the code: no smoke test can see a 404 on a
+release page.
+
+Five links across the three release pages answered **404**. Each was measured with
+`gh api repos/…/contents/<path>?ref=arena/8d696e12-tv` before anything was changed:
+
+| page | the dead path |
+| --- | --- |
+| residential | `dist/PARDIK-IPTV-RonikaPalace-Kohak-Win10-x64-2.7.2.06-79da26c.zip` |
+| residential | `dist/PARDIK-SMART-IPTV-Win10-x64-2.7.2.06-79da26c.zip` |
+| residential | `dist/PARDIK-SOURCE-93b17e5.zip` |
+| hotel `v2.7.2.06` | `dist/PARDIK-SMART-IPTV-Win10-x64-2.7.2.06.zip` |
+| `v2.7.1.71` | `dist/PARDIK-SMART-IPTV-Win10-x64-2.7.1.71.zip` |
+
+The cause is coherent rather than careless. H9 (round 44) stopped committing build outputs
+to `dist/`, because `!dist/*.zip` un-ignored every zip there and one `git add -A` would have
+committed ~112 MB. But the three `.gitignore` rules that un-ignored those files by **exact
+name** stayed behind, and the release pages kept pointing at the paths. The worst case was
+the **Persian** download section of the main release page — the part the field actually
+reads — offering two dead links as the way to install the product.
+
+All five now resolve, and each fix is recorded with what was measured rather than assumed:
+
+* The residential page's Persian section carries the four current Drive bundles with sizes
+  and full sha256, and now separates the two install paths that used to be described as
+  one: the portable bundle needs no installer and no internet (`PORTABLE.bat`, python +
+  ffmpeg + VLC inside), while the hotel and slim bundles do install and do download python
+  and ffmpeg on first run.
+* Its source section points at `PARDIK-SOURCE-889d37b.zip` with the current contents
+  (557 files, section N of this register, the eight new suites).
+* The hotel release gained a bundle built for it: `PARDIK-SMART-IPTV-Win10-x64-2.7.2.06-
+  73700d1.zip`, 521 entries / 12,501,807 B. Its app code is **byte-identical** to the three
+  `889d37b` bundles — `git diff 889d37b..73700d1` touches only this register's archive and
+  `MANIFEST.json`, neither of which ships in a runtime bundle — so only `build_info.json`
+  carries the later stamp. Verified by extracting and **running** the artifact: boots as
+  `mode=hotel`, page 200 / 27,087 B, `/api/config` reports `mode=hotel`, and the round-50
+  origin gate answers 403 to a hostile `Origin` (naming it in the body), 403 to
+  `Origin: null`, 204 with only `Allow` to a same-origin preflight, and **404 rather than
+  403** to an unrouted Origin-less POST, with `server_ip` still `127.0.0.1` afterwards.
+* The `v2.7.1.71` artifact was **not rebuilt**. Rebuilding would have produced something
+  that merely *looks* like the file whose checksum that page has published since the version
+  shipped. It was recovered byte-exactly with `git show a9ac72a:dist/…` and matches all
+  three numbers the page always claimed — 11,546,659 B, 454 entries, sha256 `659683c7…` —
+  so the page keeps its original claim and gains a working link. It is labelled
+  **HISTORICAL** on the page and in `MANIFEST.json`, because it predates rounds 39–50 and
+  carries none of their fixes.
+
+`.gitignore` is what stops this recurring silently: the three stale exact-name un-ignore
+rules are gone, replaced by wildcards for the hotel and residential build names, so **every
+name `build_package.sh` can emit is now ignored** while the three APK evidence bundles stay
+tracked because this register cites them. Verified with `git check-ignore` in both
+directions — a freshly built hotel bundle went from untracked-and-one-`git add -A`-away from
+a 12.5 MB commit, to ignored; the three APK bundles still report `ignored=no`.
+
+The final audit re-read all three **live** pages and classified every Drive id against the
+account's non-trashed set: **zero** `raw`/`blob` links remain, ten referenced ids resolve,
+and all five trashed ids sit inside a section whose heading or prose says the links are
+dead. That last check needed a second pass: the first one tracked only `##` headings and so
+reported a round-43 build table as fine, when it was in fact a `###` subsection titled
+*Build 4363c81 downloads* presenting two trashed links with no warning at all. A link audit
+that classifies by heading must read every heading level it can be nested under.
+
+Also measured and deliberately **left alone**: the account holds **48 further PARDIK
+bundles, 2.60 GB** (25 of them portables, 2.32 GB) that no release page references — every
+build from `0644956` through `694e3b1`. They are not broken links, they are unlinked
+history, and deleting them was not asked for, so they are reported with their size rather
+than removed.
