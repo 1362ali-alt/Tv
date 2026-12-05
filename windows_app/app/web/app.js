@@ -2222,11 +2222,63 @@ function playStale(gen) {
 const STALL_SAY_MS = 15000;
 const STALL_MC_ESCALATE_MS = 55000;
 
+/* R56 (field 2026-12-06, photo 2: a minute or two of picture, then damaged
+   audio AND video with no error and no spinner): slice-level UDP loss does
+   not throw - the TS structure survives, the decoder just eats damaged
+   frames until a healthy keyframe. The only witness is the backend's
+   continuity/overrun counters, so watch them while a udp channel plays: a
+   jump of 16+ dropped packets between two 10 s polls names the episode once
+   for the resident (the damage during a burst is the network's, not the
+   app's), and three quiet polls close the episode so the next burst is
+   named again. The same deltas in backend.log are what the next field
+   report has to carry. The monitor lives OUTSIDE playItem on purpose: its
+   awaits belong to a detached 10 s tick, and the ب‑۶ pin in
+   test_b6_playgen.js counts every await inside playItem as one that must
+   carry a stale-run guard - a poll that can never touch playItem's control
+   flow must not spend that budget. */
+function startLossMonitor() {
+  clearInterval(S._lossW);
+  S._lossW = setInterval(lossMonitorTick, 10000);
+}
+async function lossMonitorTick() {
+  if (S.cur !== "scr-player") { clearInterval(S._lossW); return; }
+  try {
+    const r = await fetch("/api/streams");
+    if (!r.ok) return;
+    const rows = await r.json();
+    const mine = (rows || [])
+      .filter((x) => x.protocol === "udp")
+      .sort((a, b) => (a.idle_s || 0) - (b.idle_s || 0))[0];
+    if (!mine) return;
+    const lost = (mine.continuity_errors || 0) + (mine.overruns || 0);
+    if (S._lossPrev == null) { S._lossPrev = lost; return; }
+    const dl = lost - S._lossPrev; S._lossPrev = lost;
+    const bk = String((((S.playerCtx || {}).item) || {}).id ?? "");
+    if (dl >= 16) {
+      S._lossQuiet = 0;
+      S._lossSaid = S._lossSaid || {};
+      if (bk && !S._lossSaid[bk]) {
+        S._lossSaid[bk] = true;
+        toast(t("loss_episode",
+          "این کانال در مسیرِ شبکه packet loss دارد؛ خرابیِ تصویر و " +
+          "صدا حینِ burst از شبکه است نه از برنامه - با نخستین " +
+          "keyframe سالم همگام می‌شود"));
+      }
+    } else if (dl === 0 && ++S._lossQuiet >= 3 && S._lossSaid) {
+      S._lossQuiet = 0;
+      if (bk) S._lossSaid[bk] = false;
+    }
+  } catch (e) {}
+}
 async function playItem(item, opts) {
   const gen = (S._playGen = (S._playGen || 0) + 1);
   S.playerCtx.item = item;
   S._aoDone = false;
-  S._hlsRecov = false;
+  /* R56: the recovery coin is now a budget with a rolling window (see the
+     Hls ERROR handler below), and the loss monitor starts silent on every
+     fresh attempt at a channel. */
+  S._hlsRecovTs = [];
+  S._lossPrev = null; S._lossQuiet = 0;
   if (!(opts && opts.keepMode)) S.playerCtx.mode = "";
   /* H8: endRetried belongs with mcRetried - it must survive the automatic
      recovery chain (which passes keepRetry) but be cleared for any fresh,
@@ -2467,16 +2519,53 @@ async function playItem(item, opts) {
       S.hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play().catch(() => {}); });
       S.hls.on(Hls.Events.ERROR, (e, d) => {
         if (!d.fatal) return;
-        /* one MSE recovery for transient glitches; mediaSourceRequiresReset
-           belongs to the transcode escalation in showPlayerError */
+        /* R56 (field 2026-12-06, photo 1: a few seconds of picture on IRIB
+           TV3 HD, then Loading, then reconnect, repeating): recovery is a
+           BUDGET, not a one-shot coin. The `!S._hlsRecov` flag this block
+           carried since round 44 was spent by the first transient glitch of
+           an attempt and never given back; on a lossy HD feed every fatal
+           MEDIA_ERROR after it walked straight into showPlayerError - which
+           on this box declines the VLC hand-off (blind route, R54) and
+           replays the channel through the software transcode: a full
+           loading-spinner cycle for a feed that was STILL arriving. hls.js's
+           own remedy for a damaged fragment is recoverMediaError(): flush
+           the SourceBuffer and resync at the live edge, in place, no new
+           session, no spinner. Four inside a rolling 120 s window: a bursty
+           evening recovers in place, while a feed that dies outright
+           exhausts the budget in seconds and still reaches the honest
+           ladder. mediaSourceRequiresReset stays out - that detail IS the
+           transcode escalation's case. */
         if (d.type === Hls.ErrorTypes.MEDIA_ERROR &&
-            d.details !== "mediaSourceRequiresReset" && !S._hlsRecov) {
-          S._hlsRecov = true;
-          try { S.hls.recoverMediaError(); } catch (e2) {}
-          return;
+            d.details !== "mediaSourceRequiresReset") {
+          const now = Date.now();
+          S._hlsRecovTs = (S._hlsRecovTs || []).filter((t) => now - t < 120000);
+          if (S._hlsRecovTs.length < 4) {
+            S._hlsRecovTs.push(now);
+            const bk = String((((S.playerCtx || {}).item) || {}).id ?? "");
+            S._recovSaid = S._recovSaid || {};
+            if (bk && !S._recovSaid[bk]) {
+              S._recovSaid[bk] = true;
+              toast(t("mse_recovered",
+                "چند فریمِ خراب از مسیرِ شبکه جا ماند؛ پخش بدون قطعِ جلسه " +
+                "همگامِ دوباره شد"));
+            }
+            try { S.hls.recoverMediaError(); } catch (e2) {}
+            return;
+          }
         }
         showPlayerError("hls: " + d.type + "/" + d.details);
       });
+      /* R56 (field 2026-12-06, photo 2: a minute or two of picture, then
+         damaged audio AND video with no error and no spinner): slice-level
+         UDP loss does not throw - the TS structure survives, the decoder
+         just eats damaged frames until a healthy keyframe. The only witness
+         is the backend's continuity/overrun counters, so watch them while a
+         udp channel plays: a jump of 16+ dropped packets between two 10 s
+         polls names the episode once for the resident (the damage during a
+         burst is the network's, not the app's), and three quiet polls close
+         the episode so the next burst is named again. The same deltas in
+         backend.log are what the next field report has to carry. */
+      if (kind === "udp") startLossMonitor();
     } else {
       video.src = playUrl;
       video.play().catch(() => {});
@@ -2982,6 +3071,7 @@ function vlcHandoff(url, title, force, trigger) {
             }
           }).catch(() => {});
       } catch (e) {}
+      clearInterval(S._lossW);
       try { if (S.hls) { S.hls.destroy(); S.hls = null; } } catch (e) {}
       try {
         const v = $("#video");
@@ -3082,6 +3172,7 @@ function stopVideo(hideScreen) {
      hand-over) while the user is somewhere in the menus. */
   clearTimeout(S._playW); clearTimeout(S._stallW); clearTimeout(S._stallW2);
   const video = $("#video");
+  clearInterval(S._lossW);
   try { if (S.hls) { S.hls.destroy(); S.hls = null; } } catch (e) {}
   try { video.pause(); video.removeAttribute("src"); video.load(); } catch (e) {}
   if (hideScreen !== false) {

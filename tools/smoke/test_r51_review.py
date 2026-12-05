@@ -941,6 +941,22 @@ check("R54: a declined blind hand-off returns null into the fall-throughs "
       "culprit",
       'r.reason === "vlc_mcast_blind"' in js and "rs.probe_bytes" in js
       and "upstream_probe_flowed" in js)
+check("R56: hls.js media-error recovery is a BUDGET, not a one-shot coin - "
+      "four recoverMediaError() inside a rolling 120 s window per attempt. "
+      "The round-44 one-shot flag was spent by the first transient glitch and "
+      "every MEDIA_ERROR after it reached the transcode-replay spinner on a "
+      "feed that was still arriving (field photo 1: seconds of picture, then "
+      "Loading, then reconnect, repeating)",
+      "S._hlsRecovTs.length < 4" in js and "now - t < 120000" in js
+      and "recoverMediaError()" in js and "!S._hlsRecov)" not in js)
+check("R56: a loss-episode monitor watches the backend continuity+overrun "
+      "counters while a udp channel plays - the only witness for slice-level "
+      "loss that throws nothing (field photo 2: damaged audio+video, no "
+      "error) - names the episode once per channel, and three quiet polls "
+      "close it so the next burst is named again",
+      "loss_episode" in js and "S._lossW" in js and "dl >= 16" in js
+      and "S._lossQuiet >= 3" in js
+      and "function lossMonitorTick" in js and "startLossMonitor()" in js)
 check("R55: the loader hint tells a WARM re-join from a COLD first join via a "
       "per-channel played-once memory that survives recovery re-runs of "
       "playItem - the cold wording on a warm re-join read as 'dead channel' "
@@ -1074,5 +1090,6 @@ print("R51: the review's items #1 #2 #3 #4 #5 #9 #12 (+ NEW-a, NEW-b) are "
       "the first-frame-gated 55 s escalation and the probe cross-check in "
       "the guest verdict are pinned. R55: the per-protocol restart budget, "
       "the loss counters on the watchdog kill line and the warm-rejoin hint "
-      "are pinned.")
+      "are pinned. R56: the recovery budget and the loss-episode monitor are "
+      "pinned.")
 sys.exit(0)

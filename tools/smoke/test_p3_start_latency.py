@@ -132,6 +132,19 @@ def run(src):
     except Exception as e:
         status, body = 0, repr(e)
     total = time.time() - mark
+    # R56: the watcher's window used to BE the HTTP request. That was honest
+    # while /stream/play blocked inside playlist_for, and silently became a
+    # ZERO-length window the moment the handler answers at once (a fresh
+    # session on a long-lived engine answers 200 in 0.00 s and writes the
+    # segment a second later): first_seg then measured "never observed" on a
+    # backend that was fast. Hold the window open until the artefacts actually
+    # land on disk (or 10 s), independent of how long the request took - the
+    # thing the resident feels is the segment, not the status line.
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if "first_seg" in hits and "playlist" in hits:
+            break
+        time.sleep(0.02)
     stop.set()
     th.join(timeout=2)
 
@@ -180,6 +193,38 @@ def streams():
         return []
 
 
+def clean_own_sessions(sources):
+    """R56: back-to-back runs of THIS suite strand session dirs whose STALE
+    index.m3u8 makes /stream/play answer in a quarter of a second - before
+    the new session's ffmpeg wrote anything - so the watcher's window closes
+    with first_seg 'never observed' and a fast backend measures as a slow
+    one (measured here: HTTP 200 in 0.26 s against a dir from the previous
+    run). Stop our own sessions through the public API and remove their dirs
+    so every run measures a cold start, the way a field channel-zap does.
+    Only keys /api/streams names as ours are touched."""
+    import hashlib
+    import shutil
+    # The engine keys a session by md5(source) - the SAME dir on every run,
+    # including runs whose session the 120 s reaper already forgot while the
+    # dir (and its stale index.m3u8) stayed. So the dirs are addressed by
+    # computed key, not by what /api/streams still lists; the stop POST is
+    # best-effort for the sessions that are still live.
+    for src in sources:
+        key = hashlib.md5(src.encode("utf-8")).hexdigest()
+        try:
+            req = urllib.request.Request(
+                BASE + "/api/stream/stop",
+                data=json.dumps({"src": src}).encode("utf-8"),
+                headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception:
+            pass
+        for base in data_dirs():
+            d = os.path.join(base, key)
+            if os.path.isdir(d):
+                shutil.rmtree(d, ignore_errors=True)
+
+
 def main():
     args = sys.argv[1:]
     measure_only = bool(args)
@@ -190,6 +235,7 @@ def main():
     print("=" * 70)
     print("P3 start latency - measured, then asserted")
     print("=" * 70)
+    clean_own_sessions(set(args))
     out = []
     for s in args:
         print("")
