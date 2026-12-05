@@ -153,5 +153,47 @@
   "url": "https://drive.google.com/file/d/1VrA2tSI_Sr81i82qn4HU0Wh0oxMb8F4m/view",
   "in_git": false,
   "in_git_reason": "removed from git at a90f886 (H9 policy: build outputs are Drive-only); recovered from history for republishing, and the local copy is ignored by the dist/PARDIK-SMART-IPTV-Win10-x64-*.zip rule added this round"
+ },
+ "delivery_docs": {
+  "commit": "e6bdcd4",
+  "reason": "The documents were introduced by repository path only, so they had no download link - the same class of gap as the five dead dist/*.zip links, except here the files are tracked and their GitHub links do work. Each document therefore now has two links: GitHub for reading (it renders the markdown) and Drive for downloading.",
+  "delivery_report_fa": {
+   "path": "analysis/DELIVERY_REPORT_R50_FA.md",
+   "size": 15101,
+   "md5": "86a7297a4107033779075e06b60fe130",
+   "github": "https://github.com/1362ali-alt/Tv/blob/arena/8d696e12-tv/analysis/DELIVERY_REPORT_R50_FA.md",
+   "drive_id": "1fley3fwvIbGL4NFJ5P4JbX7Z9IMh87Nv",
+   "drive_url": "https://drive.google.com/file/d/1fley3fwvIbGL4NFJ5P4JbX7Z9IMh87Nv/view"
+  },
+  "defect_register": {
+   "path": "analysis/DEFECTS_R39.md",
+   "size": 160142,
+   "md5": "7bdc65f75d3a7cc2260d0598289eac11",
+   "github": "https://github.com/1362ali-alt/Tv/blob/arena/8d696e12-tv/analysis/DEFECTS_R39.md",
+   "drive_id": "1fQoUYuACRff2DwlUkJikxjXLUyMDzS64",
+   "drive_url": "https://drive.google.com/file/d/1fQoUYuACRff2DwlUkJikxjXLUyMDzS64/view"
+  },
+  "manifest": {
+   "path": "dist/MANIFEST.json",
+   "size": 43008,
+   "md5": "a1bf0cc6081ba20e8d157f76fc49dd46",
+   "github": "https://github.com/1362ali-alt/Tv/blob/arena/8d696e12-tv/dist/MANIFEST.json",
+   "drive_id": "1pFjFAbDzGyVwJcV9lk3cD4bneDYD5vq-",
+   "drive_url": "https://drive.google.com/file/d/1pFjFAbDzGyVwJcV9lk3cD4bneDYD5vq-/view",
+   "name_on_drive": "PARDIK-MANIFEST-e6bdcd4.json"
+  },
+  "docs_bundle": {
+   "name": "PARDIK-DELIVERY-DOCS-e6bdcd4.zip",
+   "size": 89994,
+   "md5": "89b12c97e7b94057053da698c32c10f8",
+   "entries": 4,
+   "contents": "README-INDEX.txt (Persian index listing the five bundle links), DELIVERY_REPORT_R50_FA.md, DEFECTS_R39.md, MANIFEST.json",
+   "drive_id": "1mXkiAkY-XmkqE_TQw0HbrIaYqbBSC0l8",
+   "drive_url": "https://drive.google.com/file/d/1mXkiAkY-XmkqE_TQw0HbrIaYqbBSC0l8/view",
+   "in_git": false,
+   "in_git_reason": "built on demand and gitignored by the dist/PARDIK-DELIVERY-DOCS-*.zip rule added with this entry, so a rebuild cannot be committed by accident"
+  },
+  "permissions": "all four are public with role reader and allowFileDiscovery=false; md5 and size were read back from Drive for each and match the built file",
+  "snapshot_skew": "Recorded rather than hidden, because it cannot be fully removed: the Drive copy of MANIFEST.json and the copy inside PARDIK-DELIVERY-DOCS-e6bdcd4.zip were uploaded one edit BEFORE this delivery_docs key existed, so neither contains it - a manifest cannot carry its own final content, and rebuilding the zip to close the gap would only move it one entry further. The repository copy at HEAD is authoritative, readable through the GitHub link above, and is the copy the bundle sizes and hashes in this key were measured against."
  }
 }

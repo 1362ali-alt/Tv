@@ -55,6 +55,10 @@ dist/PARDIK-IPTV-SLIM-*.zip
 # (PARDIK-APK-*) stay tracked because the register cites them.
 dist/PARDIK-SMART-IPTV-Win10-x64-*.zip
 dist/PARDIK-IPTV-RonikaPalace-Kohak-Win10-x64-*.zip
+# The delivery-documents bundle (report + register + MANIFEST, uploaded to Drive so the
+# documents themselves have a download link, not only a repository path). Built on demand,
+# never committed.
+dist/PARDIK-DELIVERY-DOCS-*.zip
 analysis/out/dex_strings.txt
 analysis/res_decoded/public.xml
 analysis/res_decoded/values-strings.xml
