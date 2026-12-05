@@ -957,6 +957,18 @@ check("R56: a loss-episode monitor watches the backend continuity+overrun "
       "loss_episode" in js and "S._lossW" in js and "dl >= 16" in js
       and "S._lossQuiet >= 3" in js
       and "function lossMonitorTick" in js and "startLossMonitor()" in js)
+check("R57: +discardcorrupt became the setting discard_corrupt (default "
+      "true = shipped behaviour since round 46) held out in ts_input_fflags() "
+      "so the external review's suspicion can be A/B'd on the real box - the "
+      "sandbox A/B measured the direction (734/750 decoded frames with the "
+      "flag vs 748 without, on six burst-loss patterns) but the extra frames "
+      "are corrupt-flagged garbage that reproduces the field grey-macroblock "
+      "photo when fed to MSE, so the default stays ON and the DIAGNOSE row "
+      "ts_fflags reports the current position",
+      "def ts_input_fflags" in src_txt and '"discard_corrupt": True' in src_txt
+      and '"-fflags", ts_input_fflags(),' in src_txt
+      and 'chk("ts_fflags"' in src_txt
+      and src_txt.count('"+genpts+discardcorrupt"') == 1)
 check("R55: the loader hint tells a WARM re-join from a COLD first join via a "
       "per-channel played-once memory that survives recovery re-runs of "
       "playItem - the cold wording on a warm re-join read as 'dead channel' "
@@ -1091,5 +1103,6 @@ print("R51: the review's items #1 #2 #3 #4 #5 #9 #12 (+ NEW-a, NEW-b) are "
       "the guest verdict are pinned. R55: the per-protocol restart budget, "
       "the loss counters on the watchdog kill line and the warm-rejoin hint "
       "are pinned. R56: the recovery budget and the loss-episode monitor are "
-      "pinned.")
+      "pinned. R57: the discardcorrupt A/B toggle (default ON) and its "
+      "DIAGNOSE row are pinned.")
 sys.exit(0)

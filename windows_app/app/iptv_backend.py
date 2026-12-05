@@ -152,6 +152,11 @@ DEFAULTS = {
     "last_channel": None,
     "device_iface": "",
     "device_iface_kind": "unknown",
+    # R57 (external review of 8147d18): the ffmpeg input flag +discardcorrupt
+    # became a setting so the field can A/B it on the real box. Default true
+    # = shipped behaviour since round 46; see ts_input_fflags() for the
+    # measured sandbox A/B and why the default did not move.
+    "discard_corrupt": True,
 }
 
 
@@ -2391,6 +2396,18 @@ def diagnose():
         "دارد: VLC پنجرهٔ سیاه نشان می‌دهد در حالی که ffmpegِ پین‌شده دریافت "
         "می‌کند. این ردیف همان قیاس را در عکس میدانی دیدنی می‌کند.")
 
+    ffl = ts_input_fflags()
+    chk("ts_fflags", True,
+        ("ffmpeg با `%s` اجرا می‌شود - بسته‌های آسیب‌دیده دور ریخته می‌شوند "
+         "(پیش‌فرض از راند ۴۶)" % ffl)
+        if "discardcorrupt" in ffl else
+        ("ffmpeg با `%s` اجرا می‌شود - فریم‌های آسیب‌دیده به دیکدر می‌رسند "
+         "(تنظیمِ discard_corrupt خاموش است)" % ffl),
+        "کلیدِ A/B راند ۵۷: جایِ این تنظیم را در settings.json یا با "
+        "POST /api/settings عوض کنید و بعد کانال را دوباره بزنید. خاموش "
+        "یعنی فریمِ خراب به MSE می‌رسد؛ روشن یعنی فریمِ خراب دور ریخته "
+        "می‌شود. تصمیمِ میدان با این ردیف گرفته می‌شود، نه با حدس.")
+
     # 5. can those URLs be played here?
     kinds = {}
     for c in chans:
@@ -2798,6 +2815,40 @@ def rtsp_timeout_opt():
 
 
 _HTTP_RECONNECT = None
+
+
+def ts_input_fflags():
+    """The -fflags value every ffmpeg input of this engine gets.
+
+    +genpts is not negotiable: a copied TS off the wire carries no usable
+    presentation timestamps for the HLS muxer.
+
+    R57 (external review of 8147d18): +discardcorrupt is the one flag here
+    that settings.json can move ("discard_corrupt", default true = the
+    behaviour shipped since round 46). The review suspected the flag of
+    killing whole GOPs on burst loss and recommended defaulting it OFF for
+    multicast. The sandbox A/B (this repo's ffmpeg, a 30 s 720p25 x264
+    GOP-50 source, six bursts of 30 missing 1316-byte datagrams, and the
+    same bursts as payload corruption with sync bytes intact) measured the
+    DIRECTION but not the severity or the prescription: 734/750 frames
+    decoded with the flag, 748/750 without - yet no GOP-wide kill (0.64 s
+    of picture lost across all six bursts) and no "non-existing PPS" in
+    either position, because x264 repeats SPS/PPS at every IDR. And the
+    frames the flag drops are corrupt-flagged frames: without it the decoder
+    turns them into visible garbage, and garbage into MSE is exactly the
+    field photo of 2026-12-06 (grey picture + macroblocks, no error). More
+    decoded frames is not more playable frames. The default therefore stays
+    ON; the toggle exists so a field A/B on the real feed can settle it with
+    the resident's own eyes instead of anyone's synthetic clip.
+
+    Flip with POST /api/settings {"discard_corrupt": false}; the DIAGNOSE
+    row "ts_fflags" shows the current position. Sessions started before the
+    flip keep their old args - re-tune the channel afterwards.
+    """
+    v = SETTINGS.get("discard_corrupt", True)
+    if isinstance(v, str):
+        v = v.strip().lower() not in ("0", "false", "no", "off", "")
+    return "+genpts+discardcorrupt" if v else "+genpts"
 
 
 def http_reconnect_opts():
@@ -4169,7 +4220,7 @@ class StreamSession(object):
         # budget a hotel PC does not have); audio is always re-encoded to
         # AAC, which every MSE implementation decodes.
         args += ["-analyzeduration", "3000000", "-probesize", "4000000",
-                 "-fflags", "+genpts+discardcorrupt",
+                 "-fflags", ts_input_fflags(),
                  "-i", udp_bind_url(self.source),
                  "-map", "0:v:0?", "-map", "0:a:0?", "-sn", "-dn"]
         if self.mode == "transcode" and ffmpeg_has_x264():
