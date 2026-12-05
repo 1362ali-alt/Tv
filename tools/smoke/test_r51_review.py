@@ -382,8 +382,14 @@ check("NEW-b: /api/streams now carries the decay settings a technician needs",
                                 "stall_grace_s", "idle_s", "bytes_in")),
       sorted(fields))
 B.STREAMS.sessions.pop(probe.key, None)
-check("NEW-b: restart_budget is still 2 - decay gives the budget back, it does "
-      "not raise it", fields.get("restart_budget") == 2,
+check("R55: restart_budget is per-protocol - 6 on multicast, where every "
+      "in-place restart costs a cold re-join of 45-60 s and the field's HD "
+      "cuts spent two restarts into a death cycle; 2 on unicast, where a long "
+      "ladder only delays the honest error. Decay still gives every spent "
+      "restart back after five healthy minutes",
+      fields.get("restart_budget") == 6
+      and sess(MC, first_media=time.time()).restart_cap() == 6
+      and sess("http://127.0.0.1:8030/x.ts").restart_cap() == 2,
       fields.get("restart_budget"))
 
 print("\n== part 3: claim #12 + NEW-a - one function decides the protocol ==")
@@ -718,6 +724,12 @@ check("R54: the automatic-hand-off gate MEASURES the OS multicast egress "
       src_txt.count('resp["probe_bytes"]'))
 check("R54: DIAGNOSE carries the vlc_mcast_route row - the two routes named "
       "for the field photo", 'chk("vlc_mcast_route"' in src_txt)
+check("R55: the watchdog kill line - the one a field log is grepped for - "
+      "carries bytes_in/overruns/continuity, so upstream bursts (continuity>0 "
+      "with bytes_in>0) are never confused with a group that never flowed",
+      "stalled %ds - killing" in src_txt
+      and "bytes_in=%d overruns=%d continuity=%d" in src_txt,
+      src_txt.count("bytes_in=%d overruns=%d continuity=%d"))
 check("POST /api/stream/stop is routed", '"/api/stream/stop"' in src_txt)
 check("the route rejects a non-playable source with 400, not 500 (N1's shape: "
       "this endpoint would otherwise be another way to aim the backend at an "
@@ -929,6 +941,12 @@ check("R54: a declined blind hand-off returns null into the fall-throughs "
       "culprit",
       'r.reason === "vlc_mcast_blind"' in js and "rs.probe_bytes" in js
       and "upstream_probe_flowed" in js)
+check("R55: the loader hint tells a WARM re-join from a COLD first join via a "
+      "per-channel played-once memory that survives recovery re-runs of "
+      "playItem - the cold wording on a warm re-join read as 'dead channel' "
+      "during every HD cut",
+      "S._playedOnce" in js and "بازپیوندِ گروه مولتی‌کست" in js
+      and "نخستین پخش یک گروه سرد" in js)
 check("#3 say < escalate", say is not None and esc is not None and say < esc,
       "%s vs %s" % (say, esc))
 check("#3 escalation lands INSIDE the backend's 60 s resume fuse, so the page "
@@ -1054,5 +1072,7 @@ print("R51: the review's items #1 #2 #3 #4 #5 #9 #12 (+ NEW-a, NEW-b) are "
       "first join, the dead-flip ast pin and the corrected MAC record are "
       "pinned. R54: the measured blind-VLC gate on automatic udp hand-offs, "
       "the first-frame-gated 55 s escalation and the probe cross-check in "
-      "the guest verdict are pinned.")
+      "the guest verdict are pinned. R55: the per-protocol restart budget, "
+      "the loss counters on the watchdog kill line and the warm-rejoin hint "
+      "are pinned.")
 sys.exit(0)

@@ -4020,6 +4020,24 @@ class StreamSession(object):
             return MC_RESUME_GRACE
         return self.stall_secs
 
+    def restart_cap(self):
+        """R55 (field 2026-12-06): how many in-place restarts a WATCHED session
+        that already delivered media may spend. Unicast keeps the original two:
+        a flaky hop or a dead VOD answers fast and a long ladder only delays
+        the honest error. Multicast gets six, and the reason is measured, not
+        tasteful: on this head-end every re-join is a COLD one (the group goes
+        quiet when our membership leaves and re-warms 45-60 s later), so each
+        restart of a lossy HD feed costs a minute of spinner - and the 14 IRIB
+        SAT HD channels that cut on upstream bursts spent their whole budget of
+        two inside a few minutes, died, and handed the page a full recovery
+        cycle (the cold-group hint on a channel that had just played). A dead
+        group can never reach this ladder (the had_media gate plus the
+        first-join path name it earlier), so a bigger budget cannot mask a
+        dead channel - it only rides out bursts on a channel that IS playing.
+        RESTART_DECAY_SECS still gives every spent restart back after five
+        healthy minutes."""
+        return 6 if self.is_mc else 2
+
     def rcvbuf_note(self):
         """P2: name the OS socket-buffer cap in the failure the resident sees,
         because "no data" on a machine that was granted 425 KB of an 8 MB
@@ -4030,9 +4048,16 @@ class StreamSession(object):
         want, got = self.rcvbuf.get("want", 0), self.rcvbuf.get("got", 0)
         if not want or got >= want:
             return ""
+        # R55: name the knob per platform. The 425984-byte grant this note
+        # was born with is the LINUX cap (rmem_max 212992, doubled by the
+        # kernel on setsockopt - measured in this sandbox); on Windows the
+        # grant is whatever AFD's receive window allows, and the two have
+        # different registry/sysctl levers, so a note that names one on the
+        # other sends the technician to a key that does not exist.
+        knob = ("Linux net.core.rmem_max" if os.name != "nt"
+                else "Windows AFD receive window")
         return (" | udp receive buffer capped by the OS at %d of %d bytes"
-                " (Windows MaxUserUdpBuff): HD feeds overrun it and drop"
-                % (got, want))
+                " (%s): HD feeds overrun it and drop" % (got, want, knob))
 
     def start(self):
         ff = find_ffmpeg()
@@ -4339,8 +4364,8 @@ class StreamSession(object):
             # media has already served its whole first-join grace - name the
             # failure now and let the player's own ladder decide what next.
             had_media = self.first_media is not None or os.path.exists(self.playlist)
-            if (not self.restarting and self.restarts < 2 and watching
-                    and had_media):
+            if (not self.restarting and self.restarts < self.restart_cap()
+                    and watching and had_media):
                 self.restarts += 1
                 self.last_restart_at = time.time()
                 self.restarting = True
@@ -4455,10 +4480,18 @@ class StreamSession(object):
                     self.error = ("no-data: source delivered nothing for %d s "
                                   "(stalled ffmpeg killed by watchdog)%s%s"
                                   % (int(idle_for), verdict, self.rcvbuf_note()))
-                    CONNECTION.note("stream watchdog: %s stalled %ds - killing%s"
+                    # R55: the kill line is the one a field log is grepped
+                    # for, so it carries the loss counters too: continuity>0
+                    # with bytes_in>0 names upstream bursts (the HD cuts),
+                    # bytes_in 0 names a group that never flowed, and the
+                    # difference is exactly what the next report must not
+                    # have to guess.
+                    CONNECTION.note("stream watchdog: %s stalled %ds - killing"
+                                    "%s bytes_in=%d overruns=%d continuity=%d"
                                     % (self.key, int(idle_for),
                                        " (group dead per probe)" if verdict
-                                       else ""))
+                                       else "", self.bytes_in, self.overruns,
+                                       self.continuity))
                     self.stop()
 
     def probe_verdict(self):
@@ -4741,7 +4774,8 @@ class StreamEngine(object):
                 "alive": s.alive(), "error": s.error,
                 "age": int(time.time() - s.started),
                 "codec": s.codec, "restarts": s.restarts,
-                "restart_budget": 2, "restart_decay_secs": RESTART_DECAY_SECS,
+                "restart_budget": s.restart_cap(),
+                "restart_decay_secs": RESTART_DECAY_SECS,
                 "secs_since_restart": (int(time.time() - s.last_restart_at)
                                        if s.last_restart_at else None),
                 "overruns": s.overruns, "continuity_errors": s.continuity,

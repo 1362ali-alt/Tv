@@ -2304,9 +2304,18 @@ async function playItem(item, opts) {
     const grp = (String(src).match(/([\d]{1,3}(?:\.[\d]{1,3}){3}:[\d]+)/) || [""])[0];
     S._mcHint = setTimeout(function () {
       const lt = $("#player-loading span");
-      if (lt && $("#player-loading").style.display !== "none")
+      if (lt && $("#player-loading").style.display !== "none") {
+        /* R55: warm re-joins say so. A channel that already pictured on this
+           box is not a cold group; telling the resident "first play of a cold
+           group takes ~1 minute" during a mid-watch re-join made every HD cut
+           look like a dead channel. */
+        const warm = !!(S._playedOnce || {})[
+          String((((S.playerCtx || {}).item) || {}).id ?? "")];
         lt.textContent = (nm(item) || "") + (grp ? " — " + grp : "") +
-          " — پیوند مولتی‌کست؛ نخستین پخش یک گروه سرد تا ~۱ دقیقه طول می‌کشد…";
+          (warm
+           ? " — بازپیوندِ گروه مولتی‌کست؛ گروه گرم است و تصویر باید طی چند ثانیه برگردد…"
+           : " — پیوند مولتی‌کست؛ نخستین پخش یک گروه سرد تا ~۱ دقیقه طول می‌کشد…");
+      }
     }, 12000);
   }
   /* R54: the stall ladder's second stage must not fire on a cold first join,
@@ -2531,6 +2540,16 @@ async function playItem(item, opts) {
   video.ontimeupdate = () => {
     S._firstFrame = true;   /* R54: a frame arrived - stalls from here on are
         mid-watch stalls, and the 55 s escalation applies to them as before */
+    /* R55: per-channel memory that survives a recovery re-run of playItem
+       (which resets _firstFrame), so the loader hint can tell a COLD first
+       join from a WARM re-join of a channel that just played - the 2026-12-06
+       HD cuts showed the cold wording on a warm re-join, which reads as
+       "this channel is broken" while the group is merely re-warming. */
+    try {
+      S._playedOnce = S._playedOnce || {};
+      const pk = String((((S.playerCtx || {}).item) || {}).id ?? "");
+      if (pk) S._playedOnce[pk] = true;
+    } catch (e) {}
     clearTimeout(S._playW); clearTimeout(S._stallW); clearTimeout(S._stallW2);
     /* BBC field case: audio plays, picture stays black - the video track is
        undecodable while audio slips through. currentTime advancing with
