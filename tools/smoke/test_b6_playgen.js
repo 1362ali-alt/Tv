@@ -241,15 +241,23 @@ check("ب‌-۲: the stale 'dead group ~10 s via probe' claim is gone from app.j
    is what makes zap-back instant. What is NOT fine is that nothing bounds it:
    these two assertions pin the current state so adding a cap is a deliberate
    act, and so the register's claim stays true. */
-check("ب‌-۳ (documented, not applied): the backend still has no cap on concurrent " +
-      "sessions - the reaper's 120 s idle rule is the only bound",
-  pySrc.indexOf("MAX_SESSION") < 0 && pySrc.indexOf("max_sessions") < 0 &&
+/* ب‌-۳, as R51 left it: the round-51 review applied a cap AFTER this suite
+   pinned the capless state - MAX_LIVE_SESSIONS=2 with LRU eviction, measured
+   and registered as O5. What the field needs from the old wording survives:
+   BELOW the cap the previous session keeps running (its IGMP membership is
+   the zap-back warm spare; P2 measured a dropped group re-warming in 45-60 s),
+   and the reaper's 120 s idle rule still collects the rest. The pin therefore
+   names the cap, the eviction, the warm-spare behaviour and the reaper, so
+   moving any of the four is a deliberate act again. */
+check("ب‌-۳ (R51): concurrent sessions are bounded by MAX_LIVE_SESSIONS=2 with " +
+      "LRU eviction, and the reaper's 120 s idle rule still collects the rest",
+  /MAX_LIVE_SESSIONS = 2/.test(pySrc) && /def _evict_lru/.test(pySrc) &&
   /now - s\.last_use > 120/.test(pySrc),
-  "looked for MAX_SESSION/max_sessions and the reaper's 120 s rule");
-check("ب‌-۳: and the previous session is indeed left running (no stop of other " +
-      "sessions when a new one is ensured)",
-  /live = protocol in \("rtsp", "udp"\)/.test(pySrc) ||
-  /live = classify\(source\) in \("rtsp", "udp"\)/.test(pySrc),
+  "looked for MAX_LIVE_SESSIONS, _evict_lru and the reaper's 120 s rule");
+check("ب‌-۳: below the cap the previous session is left running - ensure() " +
+      "stops nothing itself, and its live gate reads the protocol through " +
+      "session_protocol() (R51 O13), not a bare classify()",
+  /live = session_protocol\(source, protocol\) in \("rtsp", "udp"\)/.test(pySrc),
   "ensure()'s live gate");
 
 console.log(fail ? "\n=== " + fail + " FAILURE(S) ===" : "\n=== ALL ب‌-۶/ب‌-۷ TESTS PASS ===");

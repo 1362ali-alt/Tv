@@ -2377,6 +2377,20 @@ def diagnose():
             "صفر بایت یعنی جریان در مسیر شبکه حذف می‌شود؛ آزمون جابه‌جایی پورت در "
             "README پورتابل را انجام دهید.")
 
+    blind, egress, flowed = vlc_mcast_blind()
+    chk("vlc_mcast_route", not blind,
+        ("VLC بدون پین‌کردنِ رابط از %s join می‌شود ولی مولتی‌کست روی %s جریان "
+         "دارد - واگذاریِ خودکار به VLC روی این جعبه ممنوع است"
+         % (egress, flowed))
+        if blind else
+        ("join پیش‌فرضِ VLC و مسیرِ جریانِ مولتی‌کست هر دو روی %s است" % egress)
+        if egress else
+        ("هنوز شاهدی نیست: رابطِ جاری‌کنندهٔ مولتی‌کست ثبت نشده (ever=%s)"
+         % bool(MULTICAST.get("ever"))),
+        "روتِ پیش‌فرضِ مولتی‌کستِ ویندوز با رابطی که جریان روی آن است تفاوت "
+        "دارد: VLC پنجرهٔ سیاه نشان می‌دهد در حالی که ffmpegِ پین‌شده دریافت "
+        "می‌کند. این ردیف همان قیاس را در عکس میدانی دیدنی می‌کند.")
+
     # 5. can those URLs be played here?
     kinds = {}
     for c in chans:
@@ -2658,6 +2672,58 @@ def play_with_vlc(url, title="", force=False):
         VLC_URL, VLC_AT = url, now
         append_log("VLC spawned for %s (%s)" % (url, title or "-"))
         return {"ok": True, "installed": True, "player": vlc, "spawned": True}
+
+
+# R54 (field 2026-12-06): the two AUTOMATIC udp hand-offs (MSE codec death and
+# the 55 s stall escalation) handed the stream to VLC on every box that merely
+# HAS a VLC - but VLC's IGMP join follows the OS default multicast route, which
+# on a box whose IPTV VLAN carries no default route is the BLIND nic, while our
+# ffmpeg flows because it pins the interface. The 2026-12-05 reading "VLC's
+# empty cone means the head-end is silent" was this artefact seen from outside
+# our stack: the control build ac6c76e, which fell through to the software
+# transcode instead of handing off, played the very same IRIB groups (chunky).
+# So measure the route instead of guessing it: a connected UDP datagram socket
+# sends nothing, but the connect() runs the route lookup for 224/4 and
+# getsockname() then names the egress interface - exactly the nic an unpinned
+# multicast socket (VLC) will join through.
+VLC_AUTO_TRIGGERS = ("auto_mse_death", "panel_auto_stall_decode")
+
+
+def mcast_egress_ip(group="224.0.0.1", port=10000):
+    """The source address the OS would use for an unpinned multicast join."""
+    try:
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sk.settimeout(0.2)
+        try:
+            sk.connect((group, port))
+            return sk.getsockname()[0]
+        finally:
+            sk.close()
+    except OSError:
+        return ""
+
+
+def vlc_mcast_blind():
+    """(blind, egress, flowed): would an unpinned multicast join (VLC's) leave
+    through a different interface than the one this box's multicast actually
+    flows on? YES only with positive evidence on both sides: a flowed interface
+    from the probes (or the persisted ever + the head-end-facing ip) AND an
+    egress address that is one of our own interfaces but not that one. No
+    evidence yet, an egress equal to the flowed interface, or an egress that is
+    not ours at all (vpn tunnels, exotic routes) all answer NO - declining a
+    hand-off on uncertainty would recreate the black screen this gate exists
+    to prevent."""
+    flowed = MULTICAST.get("iface") or ""
+    if not flowed and MULTICAST.get("ever"):
+        flowed = detect_local_ip() or ""
+    if not flowed:
+        return False, "", ""
+    egress = mcast_egress_ip()
+    if not egress or egress == flowed:
+        return False, egress, flowed
+    if egress not in mcast_ifaces():
+        return False, egress, flowed
+    return True, egress, flowed
 
 
 def autostart_state():
@@ -5657,7 +5723,22 @@ class Handler(BaseHTTPRequestHandler):
             if not playable_scheme(src):
                 return self._json({"ok": False, "error": "unplayable source"}, 400)
             mode = str((data or {}).get("mode") or "copy")
-            return self._json(STREAMS.stop_source(src, mode))
+            resp = STREAMS.stop_source(src, mode)
+            # R54: bytes_in 0 alone named the head-end as the culprit, but the
+            # 2026-12-06 field proved a session can read nothing on a group the
+            # diagnostic probe flows on (a join/path fault of this session, not
+            # a silent head-end). Carry the probe's own number for the SAME
+            # group so the guest-facing verdict can tell the two apart.
+            if isinstance(resp, dict):
+                pb = None
+                for g in MULTICAST.get("groups") or []:
+                    gu = g.get("url") or ""
+                    if gu == src or norm_media_url(gu) == norm_media_url(src):
+                        pb = g.get("bytes")
+                        break
+                resp["probe_bytes"] = pb
+                resp["probe_at"] = MULTICAST.get("at") or 0.0
+            return self._json(resp)
         if u.path == "/api/vlc/ensure":
             # the decode-failure panel offers portable VLC as the recovery
             # path for streams MSE cannot decode (HEVC above all).
@@ -5807,7 +5888,32 @@ class Handler(BaseHTTPRequestHandler):
                             % (str(data.get("trigger") or "?"),
                                bool(data.get("force")),
                                data.get("url") or ""))
-            return self._json(play_with_vlc(data.get("url") or "",
+            trig = str(data.get("trigger") or "")
+            hurl = str(data.get("url") or "")
+            # R54: an AUTOMATIC hand-off on multicast must not fire on a box
+            # where VLC's own join would be blind - the page's fall-through
+            # (transcode replay for an MSE death, the kept session behind a
+            # stall panel) is the path that played the field's IRIB groups on
+            # the ac6c76e control build. Deliberate triggers (the overlay
+            # button, the panel button, the up-front setting, a freshly
+            # installed VLC) stay unconditional: that is the resident asking.
+            if trig in VLC_AUTO_TRIGGERS and hurl.startswith(("udp://", "rtp://")):
+                blind, egress, flowed = vlc_mcast_blind()
+                if blind:
+                    CONNECTION.note("vlc hand-off DECLINED (trigger=%s): the OS "
+                                    "routes unpinned multicast joins via %s "
+                                    "while this box's multicast flows on %s - "
+                                    "VLC would join blind, the internal player "
+                                    "keeps the stream" % (trig, egress, flowed))
+                    return self._json({
+                        "ok": False, "installed": True,
+                        "reason": "vlc_mcast_blind",
+                        "egress": egress, "flowed": flowed,
+                        "hint": "به VLC سپرده نشد: join مولتی‌کستِ VLC در این "
+                                "ویندوز از رابطِ %s می‌گذرد ولی جریانِ این هداند "
+                                "روی %s است؛ پخشِ داخلی ادامه می‌کند."
+                                % (egress, flowed)})
+            return self._json(play_with_vlc(hurl,
                                             data.get("title") or "",
                                             force=bool(data.get("force"))))
         # P1 (round 46): the page must be able to close the player it handed

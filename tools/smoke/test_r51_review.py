@@ -245,6 +245,43 @@ finally:
     B.CONNECTION.connected = was_con
     B.MULTICAST["ever"] = ever
 
+# --- R54: the measured VLC blind-route gate ------------------------------- #
+_was_egress, _was_ifs = B.mcast_egress_ip, B.mcast_ifaces
+_was_iface, _was_ever2 = B.MULTICAST.get("iface"), B.MULTICAST.get("ever")
+try:
+    B.MULTICAST["iface"] = "10.9.9.1"
+    B.MULTICAST["ever"] = True
+    B.mcast_egress_ip = lambda *a: "10.9.9.2"
+    B.mcast_ifaces = lambda: ["10.9.9.1", "10.9.9.2"]
+    check("R54: a flowed iface plus an OS egress on a DIFFERENT owned nic is "
+          "the blind-VLC box the 2026-12-06 field proved exists (VLC's cone "
+          "was never the head-end's silence)",
+          B.vlc_mcast_blind() == (True, "10.9.9.2", "10.9.9.1"),
+          B.vlc_mcast_blind())
+    B.mcast_egress_ip = lambda *a: "10.9.9.1"
+    check("R54: egress == flowed iface (the 2026-11-30 hotel PC, where VLC "
+          "decoded the same multicast smoothly) keeps every hand-off",
+          B.vlc_mcast_blind()[0] is False, B.vlc_mcast_blind())
+    B.mcast_egress_ip = lambda *a: "10.5.5.5"
+    check("R54: an egress that is not one of our own addresses (vpn tunnels, "
+          "exotic routes) is uncertainty, not blindness - the gate stays open",
+          B.vlc_mcast_blind()[0] is False, B.vlc_mcast_blind())
+    B.MULTICAST["iface"] = ""
+    B.MULTICAST["ever"] = False
+    B.mcast_egress_ip = lambda *a: "10.9.9.2"
+    check("R54: with no flowed evidence yet (this sandbox: no multicast at "
+          "all) the gate never declines - uncertainty must not recreate the "
+          "black screen the gate exists to prevent",
+          B.vlc_mcast_blind() == (False, "", ""), B.vlc_mcast_blind())
+    check("R54: only the two AUTOMATIC triggers pass through the gate; the "
+          "resident's own button, panel button, setting and fresh install "
+          "stay unconditional",
+          B.VLC_AUTO_TRIGGERS == ("auto_mse_death", "panel_auto_stall_decode"),
+          B.VLC_AUTO_TRIGGERS)
+finally:
+    B.mcast_egress_ip, B.mcast_ifaces = _was_egress, _was_ifs
+    B.MULTICAST["iface"], B.MULTICAST["ever"] = _was_iface, _was_ever2
+
 
 class _FakeSettings(object):
     def __init__(self):
@@ -671,6 +708,16 @@ check("R53: the /stream/play handler's exit branch names the OS cap like "
       "before any media: %s%s" in src_txt
       and src_txt.count("rcvbuf_note()") >= 5,
       src_txt.count("rcvbuf_note()"))
+check("R54: the automatic-hand-off gate MEASURES the OS multicast egress "
+      "(connected datagram socket, no packet sent) instead of guessing it, "
+      "declines with a named reason, and cross-checks the probe on stop",
+      "def mcast_egress_ip" in src_txt
+      and "VLC_AUTO_TRIGGERS = (" in src_txt
+      and 'reason": "vlc_mcast_blind"' in src_txt
+      and src_txt.count('resp["probe_bytes"]') == 1,
+      src_txt.count('resp["probe_bytes"]'))
+check("R54: DIAGNOSE carries the vlc_mcast_route row - the two routes named "
+      "for the field photo", 'chk("vlc_mcast_route"' in src_txt)
 check("POST /api/stream/stop is routed", '"/api/stream/stop"' in src_txt)
 check("the route rejects a non-playable source with 400, not 500 (N1's shape: "
       "this endpoint would otherwise be another way to aim the backend at an "
@@ -693,6 +740,38 @@ def http(method, path, body=None, timeout=20):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.getcode(), r.read()
 
+
+try:
+    code, raw = http("POST", "/api/external_player",
+                     {"url": "udp://@224.3.0.99:10099", "title": "r54",
+                      "trigger": "auto_mse_death"})
+    r54 = json.loads(raw.decode("utf-8", "replace"))
+    check("R54 live: an automatic udp hand-off answers with a measured "
+          "verdict - this sandbox has no flowed iface, so it must reach the "
+          "player lookup (VLC missing here), never crash and never decline "
+          "on uncertainty",
+          code == 200 and r54.get("ok") is False
+          and r54.get("reason") in ("not_installed", "vlc_mcast_blind"), r54)
+    code2, raw2 = http("POST", "/api/external_player",
+                       {"url": "udp://@224.3.0.99:10099", "title": "r54",
+                        "trigger": "overlay_button"})
+    r54b = json.loads(raw2.decode("utf-8", "replace"))
+    check("R54 live: the resident's own button is never gated - same sandbox "
+          "state, manual trigger reaches the player lookup",
+          code2 == 200 and r54b.get("reason") != "vlc_mcast_blind", r54b)
+    code3, raw3 = http("POST", "/api/stream/stop",
+                       {"src": "udp://@224.3.0.99:10099", "mode": "copy"})
+    r54c = json.loads(raw3.decode("utf-8", "replace"))
+    check("R54 live: the stop response carries the same-group probe "
+          "cross-check, so a 0-byte session can no longer be certified "
+          "upstream-dead against a probe that flows",
+          "probe_bytes" in r54c, sorted(r54c)[:6])
+    code4, raw4 = http("GET", "/api/diagnose")
+    check("R54 live: DIAGNOSE names both routes so a field photo shows the "
+          "gate's own evidence",
+          code4 == 200 and "vlc_mcast_route" in raw4.decode("utf-8", "replace"))
+except Exception as e:
+    print("  SKIP  no backend on %s (%r) for the R54 live block" % (BASE, e))
 
 try:
     code, raw = http("GET", "/api/streams")
@@ -838,6 +917,18 @@ check("#3 the stall watchdog still SAYS something at 15 s - the field "
       "complaint it answers is 'no picture and no error message at all'",
       say == 15000, say)
 check("#3 escalation moved out to its own, later moment", esc == 55000, esc)
+check("R54: the 55 s escalation is gated on a first frame - a cold first "
+      "join belongs to the backend's 75 s first-join grace, not to the stall "
+      "ladder that used to kill the warming session at 55 s (Afagh, "
+      "2026-12-06)",
+      "S._firstFrame = false;" in js and "S._firstFrame = true;" in js
+      and "if (!S._firstFrame) {" in js)
+check("R54: a declined blind hand-off returns null into the fall-throughs "
+      "(transcode replay / kept warming session) with a once-per-channel "
+      "hint, and the guest verdict cross-checks the probe before naming a "
+      "culprit",
+      'r.reason === "vlc_mcast_blind"' in js and "rs.probe_bytes" in js
+      and "upstream_probe_flowed" in js)
 check("#3 say < escalate", say is not None and esc is not None and say < esc,
       "%s vs %s" % (say, esc))
 check("#3 escalation lands INSIDE the backend's 60 s resume fuse, so the page "
@@ -961,5 +1052,7 @@ print("R51: the review's items #1 #2 #3 #4 #5 #9 #12 (+ NEW-a, NEW-b) are "
       "trigger-named hand-off and the guest-facing upstream verdict are "
       "pinned. R53: the persisted ever flag, the handshake-gated patient "
       "first join, the dead-flip ast pin and the corrected MAC record are "
-      "pinned.")
+      "pinned. R54: the measured blind-VLC gate on automatic udp hand-offs, "
+      "the first-frame-gated 55 s escalation and the probe cross-check in "
+      "the guest verdict are pinned.")
 sys.exit(0)

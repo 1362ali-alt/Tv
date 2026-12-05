@@ -73,10 +73,39 @@ def watch_session(mark, stop, hits):
                 names = []
             if "dir_files" not in hits and names:
                 hits["dir_files"] = time.time() - mark
-            segs = [n for n in names if n.startswith("seg") and n.endswith(".ts")]
-            if segs and "first_seg" not in hits:
-                hits["first_seg"] = time.time() - mark
-                hits["seg_name"] = sorted(segs)[0]
+            # R54: stamp first_seg from ANY session dir whose segment FILE was
+            # written after this run started, not from the dir the first poll
+            # happened to lock onto. Back-to-back runs leave stale dirs with
+            # fresh mtimes (the reaper and stop paths touch them), and the
+            # locked dir could then be last run's dead udp session - which
+            # never writes a segment - making a fast first segment measure as
+            # "never observed" (-1). File mtime is the event; the dir is not.
+            if "first_seg" not in hits:
+                for base2 in data_dirs():
+                    try:
+                        ents2 = [os.path.join(base2, x) for x in os.listdir(base2)
+                                 if os.path.isdir(os.path.join(base2, x))]
+                    except Exception:
+                        continue
+                    for d2 in ents2:
+                        try:
+                            segs = [n for n in os.listdir(d2)
+                                    if n.startswith("seg") and n.endswith(".ts")]
+                        except Exception:
+                            continue
+                        for n in segs:
+                            try:
+                                mt = os.path.getmtime(os.path.join(d2, n))
+                            except OSError:
+                                continue
+                            if mt >= mark - 0.5:
+                                hits["first_seg"] = time.time() - mark
+                                hits["seg_name"] = n
+                                break
+                        if "first_seg" in hits:
+                            break
+                    if "first_seg" in hits:
+                        break
             if "index.m3u8" in names and "playlist" not in hits:
                 hits["playlist"] = time.time() - mark
         if seen_dir and "playlist" in hits:
@@ -194,8 +223,34 @@ def main():
         d = dead[0]
         # 80.24s was the round-46 "before" number: three ffmpeg attempts, each
         # paying the 20s udp socket timeout, before the failure was named.
-        check("a dead multicast channel names its failure inside 45s "
-              "(was 80.24s)", d["total"] < 45, "%.2fs" % d["total"])
+        # R54: the 45 s bound was written when the first-join fuse was an
+        # unconditional 20 s. R53 narrowed the fail-fast population to
+        # no-history AND no-answered-handshake; every real box (and this
+        # sandbox against a healthy mock) is in the PATIENT population, where
+        # a dead first join is allowed the full 75 s first-join grace before
+        # it names itself - that is the trade the field asked for (cold groups
+        # warm 45-60 s after the join). The bound therefore moves with the
+        # population the live backend reports, and the fail-fast half stays
+        # pinned at module level in test_r51_review.py. R53's pass here was a
+        # race: the single-threaded mock dropped a handshake mid-run and
+        # flipped the backend into the fail-fast population by accident.
+        diag = {}
+        try:
+            with urllib.request.urlopen(BASE + "/api/diagnose",
+                                        timeout=30) as r:
+                diag = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception:
+            diag = {}
+        con = diag.get("connection") or {}
+        mc = diag.get("multicast") or {}
+        patient = bool(mc.get("ever")) or bool(con.get("connected"))
+        bound = 90 if patient else 45
+        check("a dead multicast channel names its failure inside %ds "
+              "(was 80.24s on the three-restart ladder; the bound moves with "
+              "the first-join population R53 measured)" % bound,
+              d["total"] < bound,
+              "%.2fs (patient=%s ever=%s connected=%s)"
+              % (d["total"], patient, mc.get("ever"), con.get("connected")))
         check("it answers 500 with a named reason, not a hang",
               d["status"] == 500 and "error" in str(d.get("body", "")),
               "status=%s body=%r" % (d["status"], str(d.get("body"))[:90]))

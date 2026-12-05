@@ -2309,6 +2309,11 @@ async function playItem(item, opts) {
           " — پیوند مولتی‌کست؛ نخستین پخش یک گروه سرد تا ~۱ دقیقه طول می‌کشد…";
     }, 12000);
   }
+  /* R54: the stall ladder's second stage must not fire on a cold first join,
+     where onwaiting is the NORMAL state until the group warms (45-60 s on this
+     head-end) and the backend's own 75 s first-join grace owns the verdict.
+     Re-armed on every zap, set by the first real frame in ontimeupdate. */
+  S._firstFrame = false;
   /* BaseApplication.curPlayingLiveProgramName -> UpdateClient?name=... */
   reportPlaying(S.playerCtx.kind === "live" ? (nm(item) || item.name || "") : "");
   /* v2.7.2.06: use_vlc_paly_live_prg hands live playback to the external
@@ -2503,6 +2508,17 @@ async function playItem(item, opts) {
         "مولتی‌کست نگه داشته شده و تا ۵۵ ثانیه برای بازگشتِ خودکارِ تصویر صبر " +
         "می‌کنیم؛ برای پخشِ فوری می‌توانید همین‌جا VLC را بزنید."),
         { stall: true, recovering: true });
+      if (!S._firstFrame) {
+        /* R54 (field 2026-12-06, Afagh): on a COLD first join this timer fired
+           at 55 s - inside the 75 s first-join grace - escalated into the
+           automatic VLC hand-off, and the hand-off STOPPED the ffmpeg session
+           that was about to receive the warmed group. The control build
+           ac6c76e had no such ladder and played the same group. With no frame
+           yet, the backend's fuse/grace is the only honest clock; the
+           recovering panel above stays as the guest-facing note and clears
+           itself on the first timeupdate. */
+        return;
+      }
       clearTimeout(S._stallW2);
       S._stallW2 = setTimeout(() => {
         if (video.paused && video.readyState >= 3) return;
@@ -2513,6 +2529,8 @@ async function playItem(item, opts) {
     }, STALL_SAY_MS);
   };
   video.ontimeupdate = () => {
+    S._firstFrame = true;   /* R54: a frame arrived - stalls from here on are
+        mid-watch stalls, and the 55 s escalation applies to them as before */
     clearTimeout(S._playW); clearTimeout(S._stallW); clearTimeout(S._stallW2);
     /* BBC field case: audio plays, picture stays black - the video track is
        undecodable while audio slips through. currentTime advancing with
@@ -2870,6 +2888,22 @@ function vlcHandoff(url, title, force, trigger) {
                  { url: src, title: title || "", force: !!force,
                    trigger: trigger || "" })
     .then(r => {
+      /* R54: the backend measured that VLC's unpinned multicast join would
+         leave through a nic this head-end's flow is not on, and declined an
+         AUTOMATIC hand-off. Returning null (not r) sends the MSE-death path
+         into its transcode replay and leaves a stall panel's session warming
+         underneath - the two fall-throughs that played the field's IRIB groups
+         on the ac6c76e control build. The hint is said once per channel: it is
+         a fact about the box, not about the zap. */
+      if (r && r.reason === "vlc_mcast_blind") {
+        S._blindSaid = S._blindSaid || {};
+        const bk = String((((S.playerCtx || {}).item) || {}).id ?? "");
+        if (bk && !S._blindSaid[bk]) {
+          S._blindSaid[bk] = true;
+          toast(r.hint || "واگذاری خودکار به VLC روی این جعبه غیرفعال است");
+        }
+        return null;
+      }
       if (!(r && r.ok)) return null;
       if (key) S._vlcHanded[key] = true;
       /* VLC IS the player now: disarm the watchdogs and the media element so
@@ -2904,7 +2938,19 @@ function vlcHandoff(url, title, force, trigger) {
                should picture. */
             if (!rs || typeof rs.bytes_in !== "number") return;
             if (classify(src) !== "udp") return;
-            if (rs.bytes_in === 0) {
+            if (rs.bytes_in === 0 && typeof rs.probe_bytes === "number" &&
+                rs.probe_bytes > 0) {
+              /* R54: the 2026-12-06 field: a session that read nothing on a
+                 group the diagnostic probe flows on is NOT proof of a silent
+                 head-end - the probe is the same box joining the same group a
+                 minute later. Name both numbers and ask for the log instead
+                 of certifying a culprit we have just contradicted. */
+              toast(t("upstream_probe_flowed",
+                "گیرندهٔ این پخش در " + (rs.age_s || 0) + " ثانیه هیچ نگرفت، اما " +
+                "پرسش تشخیصیِ همان گروه " + rs.probe_bytes + " بایت دید: جریان به " +
+                "این دستگاه می‌رسد و چیزی در مسیرِ همین session آن را حذف کرده - " +
+                "_userdata\\backend.log را بفرستید تا خطِ join دیده شود."));
+            } else if (rs.bytes_in === 0) {
               toast(t("upstream_dead",
                 "گیرندهٔ ما در " + (rs.age_s || 0) + " ثانیه حتی یک بایت از " +
                 "این گروه مولتی‌کست نگرفت. اگر VLC هم تصویر ندارد، یعنی " +
