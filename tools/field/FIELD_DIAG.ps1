@@ -1,7 +1,8 @@
 ﻿<#
 FIELD_DIAG - PARDIK IPTV field evidence collector (round 57, build 5ed0e6f)
 Put FIELD_DIAG.bat + FIELD_DIAG.ps1 INSIDE the PARDIK-SMART-IPTV folder
-(next to START.bat), start the app, put TV3 HD on, double-click FIELD_DIAG.bat.
+(next to PARDIK-SMART-IPTV.bat and STOP.bat), start the app, put TV3 HD on,
+double-click FIELD_DIAG.bat.
 It collects everything for ~2.5 minutes and leaves ONE zip on the Desktop:
 FIELDDIAG-<timestamp>.zip  - send that single file back.
 Optional switches (normally NOT needed):
