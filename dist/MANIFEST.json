@@ -6,9 +6,9 @@
   "commit": "f204679",
   "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-2.7.2.06-f204679.zip",
   "drive_id_old_r59": "1evpNRux3sYt_AZm5JumJPfnWkTk2NbFj",
-  "drive_id": null,
-  "drive_url": null,
-  "drive_download": null
+  "drive_id": "1MAsLO2YSFrjIG15QqyrnIaAR67W3x-7O",
+  "drive_url": "https://drive.google.com/file/d/1MAsLO2YSFrjIG15QqyrnIaAR67W3x-7O/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=1MAsLO2YSFrjIG15QqyrnIaAR67W3x-7O"
  },
  "commit": "f204679",
  "source": {
@@ -18,9 +18,9 @@
   "commit": "f204679",
   "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-SOURCE-f204679.zip",
   "drive_id_old_r59": "1RlrPFYDuHTa79cZCRAGmfJt4RuxheCFN",
-  "drive_id": null,
-  "drive_url": null,
-  "drive_download": null
+  "drive_id": "185mosMb7QKDBI_OQHAeZxUEYycfw7PBG",
+  "drive_url": "https://drive.google.com/file/d/185mosMb7QKDBI_OQHAeZxUEYycfw7PBG/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=185mosMb7QKDBI_OQHAeZxUEYycfw7PBG"
  },
  "slim": {
   "name": "PARDIK-IPTV-SLIM-2.7.2.06-f204679.zip",
@@ -29,9 +29,9 @@
   "commit": "f204679",
   "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-SLIM-2.7.2.06-f204679.zip",
   "drive_id_old_r59": "1NxVfh2P6Y25732AE_fgtl6jd91zAlRci",
-  "drive_id": null,
-  "drive_url": null,
-  "drive_download": null
+  "drive_id": "1vxxJMxtOcr30U6rhH_uxRk56kKOYsa7d",
+  "drive_url": "https://drive.google.com/file/d/1vxxJMxtOcr30U6rhH_uxRk56kKOYsa7d/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=1vxxJMxtOcr30U6rhH_uxRk56kKOYsa7d"
  },
  "hotel": {
   "name": "PARDIK-SMART-IPTV-Win10-x64-2.7.2.06-f204679.zip",
@@ -40,9 +40,9 @@
   "commit": "f204679",
   "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-SMART-IPTV-Win10-x64-2.7.2.06-f204679.zip",
   "drive_id_old_r59": "19U2IXB8tBAV3McVXKciccK1FR15jd2Rj",
-  "drive_id": null,
-  "drive_url": null,
-  "drive_download": null
+  "drive_id": "1W0i9Ce_o37x2QieOfJGTZrLnPc-24x9D",
+  "drive_url": "https://drive.google.com/file/d/1W0i9Ce_o37x2QieOfJGTZrLnPc-24x9D/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=1W0i9Ce_o37x2QieOfJGTZrLnPc-24x9D"
  },
  "apk_full_source": {
   "commit": "42d945b",
@@ -219,9 +219,9 @@
    "lines": 3878,
    "sections": "A-X",
    "github": "https://github.com/1362ali-alt/Tv/blob/arena/8d696e12-tv/analysis/DEFECTS_R39.md",
-   "drive_id": null,
-   "drive_url": null,
-   "drive_download": null,
+   "drive_id": "1xvd087CFo5EeMW1Qz3GXUw61aTh-hgJO",
+   "drive_url": "https://drive.google.com/file/d/1xvd087CFo5EeMW1Qz3GXUw61aTh-hgJO/view",
+   "drive_download": "https://drive.google.com/uc?export=download&id=1xvd087CFo5EeMW1Qz3GXUw61aTh-hgJO",
    "name_on_drive": "PARDIK-DEFECTS_R39-f204679.md",
    "permissions": "public, role=reader, allowFileDiscovery=false; md5 and size read back from Drive and matched",
    "note": "section W is round 59: the second field capture read with round 58's own instruments, the two defects it exposed in round 58's own transcode recipe, the fps=25 filter fix with its measurements, the dts counter, the stderr-chatter filter, FIELD_DIAG r6, and what the round deliberately left alone. The same bytes ship inside PARDIK-SOURCE-53812f8.zip as PARDIK-SOURCE/DEFECTS_R39.md. The updater defect found this round is recorded in update_path_defect above rather than in section W, because W was already built into the bundle and the Drive snapshot by the time it was found; it goes into the register with the next round.",
@@ -244,9 +244,9 @@
   "entries": 3,
   "contents": "FIELD_DIAG.bat (unchanged since r4), FIELD_DIAG.ps1 r7, README-FA.txt r7",
   "in_git": true,
-  "drive_id": null,
-  "drive_url": null,
-  "drive_download": null,
+  "drive_id": "1uM8Cbv26vABr9CAQF3QbkzQMZvxaUdFb",
+  "drive_url": "https://drive.google.com/file/d/1uM8Cbv26vABr9CAQF3QbkzQMZvxaUdFb/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=1uM8Cbv26vABr9CAQF3QbkzQMZvxaUdFb",
   "one_click": "the standing rule: no field runbook may be a list of PowerShell commands. Double-click FIELD_DIAG.bat inside PARDIK-SMART-IPTV, wait ~5-6 minutes, send back the single FIELDDIAG-<timestamp>.zip it leaves on the Desktop.",
   "prior_revisions": {
    "r5": "1-pVYfPL11pQ4pDpLzi2d2DC7M12kMYfJ",
