@@ -1,5 +1,5 @@
 ﻿<#
-FIELD_DIAG r5 - PARDIK IPTV field evidence collector (round 58)
+FIELD_DIAG r6 - PARDIK IPTV field evidence collector (round 59)
 Put FIELD_DIAG.bat + FIELD_DIAG.ps1 INSIDE the PARDIK-SMART-IPTV folder
 (next to PARDIK-SMART-IPTV.bat and STOP.bat), start the app, put TV3 HD on,
 double-click FIELD_DIAG.bat (NOT the .ps1 - the .bat handles the policy).
@@ -8,13 +8,26 @@ It collects for ~5 minutes and ALWAYS leaves output behind:
   Desktop\FIELDDIAG-<timestamp>\ folder) - send that one item back.
 r5 never dies silently (r4's rule): full console transcript, per-section
 guards, and the zip is built in a finally block from whatever was collected.
-r5 adds the measurements round 58 needs: CPU/GPU model, ffmpeg.exe CPU use
-while playing, the kernel UDP Receive Errors delta, and an OFFLINE transcode
-speed bench (capture 30 s, then encode it twice - veryfast/1280 and
-superfast/960/25fps). speed= under 1.0x on both benches proves the PC, not
-the network, is the bottleneck. CONTROL RUN: run the tool once on TV3 HD and
-once on an H.264 channel (-Group ip:port of an SD channel) and compare the
-Receive Errors deltas.
+r5 added the measurements round 58 needed (CPU/GPU model, ffmpeg.exe CPU use,
+kernel UDP Receive Errors delta, an OFFLINE transcode speed bench) and the
+2026-12-08 capture answered with them: i5-3337U 2c/4t, ffmpeg at 171% CPU,
++25 Receive Errors in 90 s (down from +91), and a live tier=tiny at
+speed=1.02x.
+r6 fixes what that capture exposed about the TOOL itself:
+  * the bench now runs the app's real recipe (fps=25 inside -vf, not the
+    output -r option that round 59 removed) and benches the two tiers the
+    app actually falls back to, light and tiny;
+  * the verdict prints the LIVE tier+speed next to the bench numbers, so a
+    contended bench can no longer read as "this PC cannot play" while the
+    app is in fact keeping up (r5 said exactly that, wrongly);
+  * index.m3u8 is captured and every segment in it is size-checked - a
+    0-byte segment LISTED in the playlist is the glitch a guest sees;
+  * the live row is sampled again AFTER the bench, so "did the governor
+    settle?" is answered by the zip and not by memory;
+  * the bench temp dir is deleted through .NET, which survives the 8.3 short
+    path in %TEMP% (r5 left a TerminatingError in the transcript).
+CONTROL RUN: run the tool once on TV3 HD and once on an H.264/SD channel
+(-Group ip:port of the SD channel) and compare the Receive Errors deltas.
 Optional switches (normally NOT needed):
   -Group 224.3.0.78:10078   probe a specific multicast group
   -WatchSecs 120            longer passive watch window
@@ -28,7 +41,7 @@ param(
   [switch]$AB
 )
 
-$VERSION = "r5"
+$VERSION = "r6"
 $ErrorActionPreference = "Continue"
 $ProgressPreference = "SilentlyContinue"
 $ts  = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -217,6 +230,8 @@ try {
     $fresh = $rows | Sort-Object { [double]$_.idle_s } | Select-Object -First 1
     $udpSrc = $fresh.source; $rowKey = $fresh.key
     Note ("playing udp row: " + $udpSrc + " key=" + $rowKey + " idle_s=" + $fresh.idle_s +
+          " tier=" + $fresh.transcode_tier_name + " speed=" + $fresh.speed_last +
+          " corrupt=" + $fresh.corrupt_lines +
           " continuity=" + $fresh.continuity_errors + " overruns=" + $fresh.overruns + " bytes_in=" + $fresh.bytes_in)
   } else { Note "no udp:// row in /api/streams (channel not playing as udp?)" }
   if ($rowKey) {
@@ -225,6 +240,26 @@ try {
       if (Test-Path $hd) {
         Get-ChildItem $hd | Sort-Object LastWriteTime | Select-Object -Last 25 Name, Length, LastWriteTime |
           Format-Table -AutoSize | Out-File (Join-Path $out "hls-segments.txt") -Encoding utf8
+        # r6: the playlist itself, and a size check of every segment it lists.
+        # r5 only listed the folder, where a 0-byte file is normal for one
+        # moment (ffmpeg opens the next segment before it fills it) - what a
+        # guest actually sees is a 0-byte segment PUBLISHED in index.m3u8.
+        $m3u8 = Join-Path $hd "index.m3u8"
+        if (Test-Path $m3u8) {
+          Copy-Item $m3u8 (Join-Path $out "index.m3u8") -Force -ErrorAction SilentlyContinue
+          $listed = @(Get-Content $m3u8 -ErrorAction SilentlyContinue | Where-Object { $_ -match '^seg[^#]*\.ts$' })
+          $bad = 0
+          foreach ($seg in $listed) {
+            $sp = Join-Path $hd $seg
+            if (-not (Test-Path $sp)) { $bad = $bad + 1 }
+            elseif ((Get-Item $sp).Length -eq 0) { $bad = $bad + 1 }
+          }
+          $onDisk = @(Get-ChildItem $hd -Filter "seg*.ts")
+          $emptyDisk = @($onDisk | Where-Object { $_.Length -eq 0 }).Count
+          Note ("hls: " + $onDisk.Count + " segments on disk (" + $emptyDisk + " empty right now), playlist lists " +
+                $listed.Count + ", of which " + $bad + " are missing or 0 bytes" +
+                $(if ($bad -gt 0) { "  <-- THE GUEST SAW THIS" } else { " (clean)" }))
+        } else { Note "hls: index.m3u8 not found in the session folder" }
         break
       }
     }
@@ -304,10 +339,17 @@ try {
       Note "bench capture FAILED (no file written)"
     } else {
       Note ("captured " + [Math]::Round((Get-Item $cap).Length / 1MB, 1) + " MB - two offline transcode runs now")
+      # r6: these are the app's OWN two fallback tiers, argument for argument
+      # (round 59 put the 25 fps cap in the -vf chain; the old "-r 25" bench
+      # measured a recipe the app no longer runs, and on ffmpeg 4.2.x that
+      # recipe encoded every frame anyway). tier0/veryfast/1280 measured
+      # speed=0.593x on the field box on 2026-12-08 and is not repeated -
+      # the question now is which fallback tier this PC can hold.
       $benches = @(
-        @{ tag = "tier0-veryfast-1280"; extra = @("-preset", "veryfast", "-vf", "scale='min(1280,iw)':-2") },
-        @{ tag = "tier1-superfast-960-r25"; extra = @("-r", "25", "-preset", "superfast", "-vf", "scale='min(960,iw)':-2") }
+        @{ tag = "tier1-light-superfast-960-fps25"; extra = @("-preset", "superfast", "-vf", "fps=25,scale='min(960,iw)':-2") },
+        @{ tag = "tier2-tiny-ultrafast-960-fps25"; extra = @("-preset", "ultrafast", "-vf", "fps=25,scale='min(960,iw)':-2") }
       )
+      $script:benchSpeed = @()
       foreach ($b in $benches) {
         $blog = Join-Path $benchDir ("bench-" + $b.tag + ".txt")
         $cmdLine = """$ff"" -hide_banner -y -stats -i ""$cap"" -map 0:v:0 -an -c:v libx264 " + ($b.extra -join " ") + " -tune zerolatency -pix_fmt yuv420p -crf 23 -f null NUL"
@@ -320,13 +362,64 @@ try {
         $fm = [regex]::Matches($body, 'frame=\s*(\d+)\s')
         if ($fm.Count -gt 0) { $fr = $fm[$fm.Count - 1].Groups[1].Value }
         Note ("bench " + $b.tag + " -> FINAL speed=" + $spd + " frames=" + $fr)
+        $sv = 0.0
+        if ([double]::TryParse(($spd -replace "x$", ""), [ref]$sv)) { $script:benchSpeed += $sv }
         Copy-Item $blog (Join-Path $out ("bench-" + $b.tag + ".txt")) -Force -ErrorAction SilentlyContinue
       }
-      Note "VERDICT RULE: speed under 1.0x on BOTH benches = this PC cannot transcode this channel live - the grey blocks are the CPU, not the cable; play the SD version"
+      # r6: a bench that runs WHILE the app plays is a contended bench. r5
+      # printed "this PC cannot transcode" from 0.593x/0.738x while the app
+      # itself was holding speed=1.02x at tier tiny - the two lines
+      # contradicted each other in the same summary.txt. So the verdict now
+      # reads the live row too and says which of the two cases it is.
+      $liveTier = "?"; $liveSpeed = "?"
+      try {
+        $ls = Get-JsonTo ($BASE + "/api/streams") "streams-bench.json"
+        $lrow = @($ls | Where-Object { $_.source -like "udp://*" } | Sort-Object { [double]$_.idle_s } | Select-Object -First 1)
+        if ($lrow.Count -gt 0) { $liveTier = $lrow[0].transcode_tier_name; $liveSpeed = $lrow[0].speed_last }
+      } catch { Save-Err ("bench live row: " + $_.Exception.Message) }
+      Note ("live app during the bench: tier=" + $liveTier + " speed=" + $liveSpeed)
+      $slow = @($script:benchSpeed | Where-Object { $_ -lt 1.0 }).Count
+      if ($liveSpeed -ne "?" -and [double]$liveSpeed -ge 1.0) {
+        Note ("VERDICT: the app IS keeping up (live speed=" + $liveSpeed + " at tier " + $liveTier +
+              "). The bench numbers are worst case - they were measured while the app played, so they only say what a SECOND stream would cost.")
+      } elseif ($script:benchSpeed.Count -eq 0) {
+        Note "VERDICT: no bench produced a speed= number - the encode never ran (see bench-*.txt in the zip). Send it anyway; the live numbers above still say something."
+      } elseif ($slow -eq $script:benchSpeed.Count) {
+        Note "VERDICT: neither bench reached 1.0x AND the live transcode is behind - this PC cannot transcode this channel live. The grey blocks are the CPU, not the cable: play the SD version of the channel."
+      } else {
+        Note ("VERDICT: mixed - " + $slow + " of " + $script:benchSpeed.Count +
+              " benches under 1.0x and live speed=" + $liveSpeed + ". Send the zip; the tier that holds is in these numbers.")
+      }
     }
-    Remove-Item $benchDir -Recurse -Force -ErrorAction SilentlyContinue
+    # r6: Remove-Item -Recurse on a path under the 8.3 short name (%TEMP% is
+    # C:\Users\YAALI~1\... on the field box) died with "An object at the
+    # specified path C:\Users\YAALI~1 does not exist" and printed a
+    # TerminatingError into the transcript. .NET deletes it without asking
+    # PowerShell to resolve the short name.
+    try { [IO.Directory]::Delete($benchDir, $true) } catch { Save-Err ("bench cleanup: " + $_.Exception.Message) }
   }
 } catch { Save-Err ("bench: " + $_.Exception.Message) }
+
+# --------------------------------------- final live state (r6: did it settle?)
+Note "== live state AFTER the bench =="
+try {
+  $s5 = Get-JsonTo ($BASE + "/api/streams") "streams-5.json"
+  $u5 = Get-JsonTo ($BASE + "/api/udpstats") "udpstats-2.json"
+  $n5 = 0
+  foreach ($r in @($s5)) {
+    if ($r.source -like "udp://*") {
+      $n5 = $n5 + 1
+      Note ("live: " + $r.source + " tier=" + $r.transcode_tier_name + " speed=" + $r.speed_last +
+            " corrupt=" + $r.corrupt_lines + " restarts=" + $r.restarts +
+            " continuity=" + $r.continuity_errors + " bytes_in=" + $r.bytes_in)
+    }
+  }
+  if ($n5 -eq 0) { Note "live: no udp:// session any more (the guest left the channel)" }
+  if ($u5 -and $null -ne $u5.in_errors) {
+    Note ("udpstats after everything: in_errors=" + $u5.in_errors + " delta=" + $u5.delta +
+          " rate_per_min=" + $u5.rate_per_min)
+  } else { Note "udpstats: not readable (non-Windows or the counter is unavailable)" }
+} catch { Save-Err ("final live state: " + $_.Exception.Message) }
 
 # ------------------------------------------------------------------- A/B -----
 if ($AB) {

@@ -131,18 +131,21 @@ try:
     s.tier = 1
     s.start()
     a1 = captured[-1]
-    check("tier 1 start(): superfast, -r 25, 960 cap, yadif GONE",
+    # R59: the 25 fps cap moved from the output "-r" option into the -vf
+    # chain; test_r59_fps_filter.py carries the measurement behind that.
+    check("tier 1 start(): superfast, 25 fps cap + 960 scale in -vf, yadif GONE",
           a1[a1.index("-preset") + 1] == "superfast"
-          and a1[a1.index("-r") + 1] == "25"
-          and any(x == "scale='min(960,iw)':-2" for x in a1)
+          and any(x == "fps=25,scale='min(960,iw)':-2" for x in a1)
+          and "-r" not in a1
           and not any("yadif" in x for x in a1), a1)
     s.proc = None
     s.tier = 2
     s.start()
     a2 = captured[-1]
-    check("tier 2 start(): ultrafast and still -r 25",
+    check("tier 2 start(): ultrafast and still 25 fps (as a filter)",
           a2[a2.index("-preset") + 1] == "ultrafast"
-          and a2[a2.index("-r") + 1] == "25", a2)
+          and any(x == "fps=25,scale='min(960,iw)':-2" for x in a2)
+          and "-r" not in a2, a2)
 finally:
     B.subprocess.Popen = _real_popen
 

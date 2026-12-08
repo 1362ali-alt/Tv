@@ -3004,7 +3004,9 @@ RCVBUF_RE = re.compile(
 # probe cannot tell interlaced from progressive reliably), and step down
 # while the measured encode speed stays under SPEED_FLOOR. Tier 1 halves the
 # output frame rate and drops the deinterlacer (a progressive 1080p50 feed
-# pays yadif for nothing); tier 2 goes ultrafast. The step is announced in
+# pays yadif for nothing - the cap is applied by an `fps=` FILTER, never by
+# the output `-r` option, see the R59 note in start()); tier 2 goes ultrafast.
+# The step is announced in
 # backend.log and via /api/streams so the resident is told the channel is
 # heavier than this PC instead of watching grey blocks in silence.
 TRANSCODE_TIERS = [
@@ -3030,7 +3032,26 @@ CORRUPT_LINE_RES = (
     ("ref", re.compile(r"could not find ref", re.I)),
     ("decode", re.compile(r"error while decoding", re.I)),
     ("pps", re.compile(r"pps id out of range|non-existing pps", re.I)),
+    # R59 (field capture FIELDDIAG-20261208-193634): the muxer's own
+    # timestamp complaint, in the wording the field's ffmpeg 4.2.x actually
+    # prints - "Application provided invalid, non monotonically increasing
+    # dts to muxer in stream 0: 1 >= 1", 736 times in one 30 s bench. The
+    # older "Non-monotonous DTS in output stream" wording is matched too.
+    # Neither used to be counted: `continuity` looked for "non-monotonous
+    # dts", which the 4.2 text does not contain, so a recipe that emitted
+    # colliding timestamps on every other frame still reported a clean
+    # session. This is OUR witness, not the feed's, which is why it left
+    # `continuity` and joined the corrupt table.
+    ("dts", re.compile(r"non monotonically increasing dts|non-monotonous dts",
+                       re.I)),
 )
+# R59: the hls muxer prints two "Opening '...' for writing" lines per 2 s
+# segment. /api/streams exposes only the last 6 entries of the 40-line
+# session ring, so on a healthy session the field capture came back with
+# 6/6 lines of that chatter and ~5 s of history - a real warning would have
+# been evicted before anyone could read it. The chatter is dropped here; the
+# counters above still see every line.
+HLS_OPEN_RE = re.compile(r"^\[hls @ [^\]]+\] Opening '.*' for writing\s*$")
 
 
 def udp_in_errors():
@@ -4316,6 +4337,23 @@ class StreamSession(object):
             # build some field bundles carry - M2's lesson, same shape).
             t = TRANSCODE_TIERS[min(self.tier, TRANSCODE_TIER_MAX)]
             vf = "yadif=0:-1:1," if t["yadif"] else ""
+            # R59: the frame-rate cap goes in the FILTER chain, ahead of
+            # scale, never as the output "-r" option. Field measurement on
+            # the box that greyed out (ffmpeg 4.2.x, Lavf58.29.100): with
+            # "-r 25" the tier-1 bench still ENCODED 1473 frames for 29.5 s
+            # of 50 fps input - identical to the 50 fps tier-0 run, so the
+            # lighter tier bought no CPU at all - and the muxer logged 736
+            # "non monotonically increasing dts" lines, i.e. it also emitted
+            # colliding timestamps (the single A/V corruption the resident
+            # reported after round 58). Dropping frames with `fps=25` before
+            # scale halves the work of BOTH scale and x264 and keeps the
+            # timestamps monotonic on every ffmpeg generation: on one
+            # 1080p50 HEVC-Main10 clip, 250 frames encoded at speed=2.79x
+            # with the filter vs 1.93x with "-r 25" (and 252 frames plus
+            # zero warnings is the best case "-r" ever produced, on ffmpeg
+            # 9 - the 4.2 behaviour above is the one this box has).
+            if t["fps"]:
+                vf += "fps=%d," % t["fps"]
             args += ["-progress", "pipe:1",
                      "-c:v", "libx264", "-preset", t["preset"],
                      "-tune", "zerolatency", "-profile:v", "main",
@@ -4323,8 +4361,6 @@ class StreamSession(object):
                      "-vf", vf + "scale='min(%d,iw)':-2" % t["width"],
                      "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
                      "-force_key_frames", "expr:gte(t,n_forced*2)"]
-            if t["fps"]:
-                args += ["-r", str(t["fps"])]
         else:
             self.mode = "copy"
             args += ["-c:v", "copy"]
@@ -4422,12 +4458,17 @@ class StreamSession(object):
                 low = txt.lower()
                 if "circular buffer overrun" in low:
                     self.overruns += 1
-                if ("continuity check failed" in low or "packet corrupt" in low
-                        or "non-monotonous dts" in low):
+                # R59: DTS collisions moved to corrupt["dts"] - the page's
+                # loss monitor sums continuity_errors + overruns +
+                # corrupt_lines, so counting one line in two places would
+                # have doubled it.
+                if "continuity check failed" in low or "packet corrupt" in low:
                     self.continuity += 1
                 for _ck, _cr in CORRUPT_LINE_RES:
                     if _cr.search(txt):
                         self.corrupt[_ck] += 1
+                if HLS_OPEN_RE.match(txt):
+                    continue          # R59: hls muxer chatter (see HLS_OPEN_RE)
                 self.log.append(txt)
         except Exception:
             pass
