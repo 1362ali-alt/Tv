@@ -1,13 +1,20 @@
 ﻿<#
-FIELD_DIAG r4 - PARDIK IPTV field evidence collector (round 57, build 5ed0e6f)
+FIELD_DIAG r5 - PARDIK IPTV field evidence collector (round 58)
 Put FIELD_DIAG.bat + FIELD_DIAG.ps1 INSIDE the PARDIK-SMART-IPTV folder
 (next to PARDIK-SMART-IPTV.bat and STOP.bat), start the app, put TV3 HD on,
 double-click FIELD_DIAG.bat (NOT the .ps1 - the .bat handles the policy).
-It collects for ~2.5 minutes and ALWAYS leaves output behind:
+It collects for ~5 minutes and ALWAYS leaves output behind:
   Desktop\FIELDDIAG-<timestamp>.zip   (or, if zipping itself fails,
   Desktop\FIELDDIAG-<timestamp>\ folder) - send that one item back.
-r4 never dies silently: full console transcript, per-section guards, and the
-zip is built in a finally block from whatever was collected.
+r5 never dies silently (r4's rule): full console transcript, per-section
+guards, and the zip is built in a finally block from whatever was collected.
+r5 adds the measurements round 58 needs: CPU/GPU model, ffmpeg.exe CPU use
+while playing, the kernel UDP Receive Errors delta, and an OFFLINE transcode
+speed bench (capture 30 s, then encode it twice - veryfast/1280 and
+superfast/960/25fps). speed= under 1.0x on both benches proves the PC, not
+the network, is the bottleneck. CONTROL RUN: run the tool once on TV3 HD and
+once on an H.264 channel (-Group ip:port of an SD channel) and compare the
+Receive Errors deltas.
 Optional switches (normally NOT needed):
   -Group 224.3.0.78:10078   probe a specific multicast group
   -WatchSecs 120            longer passive watch window
@@ -21,7 +28,7 @@ param(
   [switch]$AB
 )
 
-$VERSION = "r4"
+$VERSION = "r5"
 $ErrorActionPreference = "Continue"
 $ProgressPreference = "SilentlyContinue"
 $ts  = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -98,6 +105,40 @@ try {
     Out-File (Join-Path $out "netip.txt") -Encoding utf8
 } catch { Save-Err ("adapter list: " + $_.Exception.Message) }
 
+Note "== hardware (round 58's missing measurement #1) =="
+try {
+  Get-CimInstance Win32_Processor |
+    Format-List Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed |
+    Out-File (Join-Path $out "cpu.txt") -Encoding utf8
+  Get-CimInstance Win32_VideoController |
+    Format-List Name, DriverVersion, AdapterRAM |
+    Out-File (Join-Path $out "cpu.txt") -Append -Encoding utf8
+  $cpuRow = @(Get-CimInstance Win32_Processor)[0]
+  if ($cpuRow) { Note ("cpu: " + $cpuRow.Name + " cores=" + $cpuRow.NumberOfCores + "/" + $cpuRow.NumberOfLogicalProcessors + " maxMHz=" + $cpuRow.MaxClockSpeed) }
+  $gpuRow = @(Get-CimInstance Win32_VideoController)[0]
+  if ($gpuRow) { Note ("gpu: " + $gpuRow.Name) }
+} catch { Save-Err ("cpu: " + $_.Exception.Message) }
+
+Note "== ffmpeg.exe CPU use (measurement #2: 100%+ of ALL cores = saturated) =="
+try {
+  $ffp = @(Get-Process ffmpeg -ErrorAction SilentlyContinue)
+  if ($ffp.Count -eq 0) {
+    Note "no ffmpeg.exe process running - IS THE CHANNEL PLAYING?"
+  } else {
+    $c0 = @{}
+    foreach ($fp in $ffp) { $c0[$fp.Id] = $fp.TotalProcessorTime.TotalSeconds }
+    $t0 = Get-Date
+    Start-Sleep -Seconds 10
+    $el = ((Get-Date) - $t0).TotalSeconds
+    foreach ($fp in @(Get-Process ffmpeg -ErrorAction SilentlyContinue)) {
+      if ($c0.ContainsKey($fp.Id)) {
+        $pct = [Math]::Round((($fp.TotalProcessorTime.TotalSeconds - $c0[$fp.Id]) / $el) * 100, 1)
+        Note ("ffmpeg pid=" + $fp.Id + " cpu=" + $pct + "% (all cores summed, " + [Math]::Round($el) + "s sample)")
+      }
+    }
+  }
+} catch { Save-Err ("ffcpu: " + $_.Exception.Message) }
+
 Net-Snapshot "before"
 $nSnap = 4
 for ($i = 1; $i -le $nSnap; $i++) {
@@ -129,6 +170,17 @@ try {
     }
   }
 } catch { Save-Err ("netstats delta: " + $_.Exception.Message) }
+
+try {
+  $rawB = Get-Content (Join-Path $out "netstat-before.txt") -Raw -ErrorAction SilentlyContinue
+  $rawA = Get-Content (Join-Path $out "netstat-after.txt") -Raw -ErrorAction SilentlyContinue
+  $mB = [regex]::Match($rawB, "Receive Errors\s*=\s*(\d+)")
+  $mA = [regex]::Match($rawA, "Receive Errors\s*=\s*(\d+)")
+  if ($mB.Success -and $mA.Success) {
+    $dUdp = [int64]$mA.Groups[1].Value - [int64]$mB.Groups[1].Value
+    Note ("UDP kernel Receive Errors delta during watch = " + $dUdp + " (0 = the app kept up; >0 = THIS PC dropped datagrams while the NIC counters stayed clean)")
+  }
+} catch { Save-Err ("udp delta: " + $_.Exception.Message) }
 
 # ------------------------------------------------------------- backend.log --
 Note "== backend.log =="
@@ -235,6 +287,46 @@ try {
     if (-not $ok) { Note "probe FAILED on every local address (0 bytes?) - raw output saved in probe.txt" }
   }
 } catch { Save-Err ("probe: " + $_.Exception.Message) }
+
+# ------------------------------------------------- offline transcode bench --
+Note "== offline speed bench (measurement #3: the real ceiling of this PC) =="
+try {
+  if (-not $ff) { Note "bench skipped: no ffmpeg.exe found" }
+  elseif (-not $ok) { Note "bench skipped: the live probe never succeeded" }
+  else {
+    Note ("bench runs WHILE the app keeps playing - numbers are worst case")
+    $benchDir = Join-Path $env:TEMP ("fdbench-" + $ts)
+    New-Item -ItemType Directory -Force -Path $benchDir | Out-Null
+    $cap = Join-Path $benchDir "cap.ts"
+    Note ("capturing 30 s of the live feed with -c copy ...")
+    cmd /c """$ff"" -hide_banner -loglevel error -y -i ""$url"" -t 30 -c copy ""$cap"" 2>&1" | Out-Null
+    if (-not (Test-Path $cap)) {
+      Note "bench capture FAILED (no file written)"
+    } else {
+      Note ("captured " + [Math]::Round((Get-Item $cap).Length / 1MB, 1) + " MB - two offline transcode runs now")
+      $benches = @(
+        @{ tag = "tier0-veryfast-1280"; extra = @("-preset", "veryfast", "-vf", "scale='min(1280,iw)':-2") },
+        @{ tag = "tier1-superfast-960-r25"; extra = @("-r", "25", "-preset", "superfast", "-vf", "scale='min(960,iw)':-2") }
+      )
+      foreach ($b in $benches) {
+        $blog = Join-Path $benchDir ("bench-" + $b.tag + ".txt")
+        $cmdLine = """$ff"" -hide_banner -y -stats -i ""$cap"" -map 0:v:0 -an -c:v libx264 " + ($b.extra -join " ") + " -tune zerolatency -pix_fmt yuv420p -crf 23 -f null NUL"
+        cmd /c "$cmdLine > ""$blog"" 2>&1"
+        $body = ""
+        if (Test-Path $blog) { $body = Get-Content $blog -Raw -ErrorAction SilentlyContinue }
+        $spd = "?"; $fr = "?"
+        $ms = [regex]::Matches($body, 'speed=\s*([0-9.]+)x')
+        if ($ms.Count -gt 0) { $spd = $ms[$ms.Count - 1].Groups[1].Value + "x" }
+        $fm = [regex]::Matches($body, 'frame=\s*(\d+)\s')
+        if ($fm.Count -gt 0) { $fr = $fm[$fm.Count - 1].Groups[1].Value }
+        Note ("bench " + $b.tag + " -> FINAL speed=" + $spd + " frames=" + $fr)
+        Copy-Item $blog (Join-Path $out ("bench-" + $b.tag + ".txt")) -Force -ErrorAction SilentlyContinue
+      }
+      Note "VERDICT RULE: speed under 1.0x on BOTH benches = this PC cannot transcode this channel live - the grey blocks are the CPU, not the cable; play the SD version"
+    }
+    Remove-Item $benchDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+} catch { Save-Err ("bench: " + $_.Exception.Message) }
 
 # ------------------------------------------------------------------- A/B -----
 if ($AB) {

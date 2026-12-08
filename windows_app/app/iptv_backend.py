@@ -2988,6 +2988,77 @@ BAD_VIDEO_RE = re.compile(
 RCVBUF_RE = re.compile(
     r"attempted to set receive buffer to size (\d+)"
     r" but it only ended up set as (\d+)", re.I)
+
+# R58 (external review of the field capture FIELDDIAG-20261207-212911): the
+# TV3 HD feed is HEVC Main10 1080p50 and the field PC decodes it at
+# speed=0.8x with NOTHING else running - the kernel then drops UDP datagrams
+# (Receive Errors +91 in 90 s) because ffmpeg only reads the socket once the
+# previous frame is finished. The bundled Windows ffmpeg has no pthread
+# (probe.txt: "'circular_buffer_size' option ... not supported on this
+# build"), so -fifo_size/-overrun_nonfatal are inert there and overruns/
+# continuity_errors stayed 0 while the picture greyed out: the damage shows
+# up as corrupt NALs ("PPS id out of range", "Could not find ref with POC")
+# instead. A transcode preset that is right for a strong PC is therefore a
+# self-inflicted packet loss on a weak one. Tiers: start with today's
+# settings (yadif is kept ONLY there - IRIB 1080i sources exist and the
+# probe cannot tell interlaced from progressive reliably), and step down
+# while the measured encode speed stays under SPEED_FLOOR. Tier 1 halves the
+# output frame rate and drops the deinterlacer (a progressive 1080p50 feed
+# pays yadif for nothing); tier 2 goes ultrafast. The step is announced in
+# backend.log and via /api/streams so the resident is told the channel is
+# heavier than this PC instead of watching grey blocks in silence.
+TRANSCODE_TIERS = [
+    {"name": "full", "preset": "veryfast", "fps": 0, "width": 1280,
+     "yadif": True},
+    {"name": "light", "preset": "superfast", "fps": 25, "width": 960,
+     "yadif": False},
+    {"name": "tiny", "preset": "ultrafast", "fps": 25, "width": 960,
+     "yadif": False},
+]
+TRANSCODE_TIER_MAX = len(TRANSCODE_TIERS) - 1
+SPEED_FLOOR = 0.97        # below this a LIVE transcode falls behind the feed
+SPEED_LOW_SECS = 20       # ... for this long before one step down
+SPEED_RE = re.compile(r"speed=\s*([0-9.]+)x")
+# Corrupt-frame witnesses that ARE printed at the running loglevel (the
+# existing continuity counter watches lines ffmpeg only prints at debug -
+# the reviewer's "counters were blind" point). Each is counted per session
+# and surfaced by /api/streams; these, not overruns, are what a Windows box
+# with a pthread-less ffmpeg can report about a damaged feed.
+CORRUPT_LINE_RES = (
+    ("dropped", re.compile(r"dropped corrupted packet", re.I)),
+    ("pes", re.compile(r"pes packet size mismatch", re.I)),
+    ("ref", re.compile(r"could not find ref", re.I)),
+    ("decode", re.compile(r"error while decoding", re.I)),
+    ("pps", re.compile(r"pps id out of range|non-existing pps", re.I)),
+)
+
+
+def udp_in_errors():
+    """R58: cumulative UDP InErrors for the whole box (kernel-level socket
+    drops - what a consumer that reads too slowly produces), or None where
+    iphlpapi is unavailable. Read through ctypes, no subprocess, no cost to
+    the /api/streams poll loop. The field capture showed NIC discards/errs 0
+    while this counter moved 91 in 90 s: the split between "the cable drops"
+    and "WE drop" lives in exactly this pair of numbers."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        class _MIB_UDPSTATS(ctypes.Structure):
+            _fields_ = [("dwInDatagrams", ctypes.c_uint32),
+                        ("dwNoPorts", ctypes.c_uint32),
+                        ("dwInErrors", ctypes.c_uint32),
+                        ("dwOutDatagrams", ctypes.c_uint32),
+                        ("dwNumAddrs", ctypes.c_uint32)]
+
+        st = _MIB_UDPSTATS()
+        if ctypes.windll.iphlpapi.GetUdpStatistics(ctypes.byref(st)) == 0:
+            return int(st.dwInErrors)
+    except Exception:
+        pass
+    return None
+
 STALL_SECS_MC = 25
 # Field 2026-11-30: on this head-end a multicast group starts flowing only
 # ~45-60 s AFTER the first IGMP join (switch/head-end group activation). The
@@ -3982,6 +4053,14 @@ class StreamSession(object):
         self.rcvbuf = None          # P2: {"want":N,"got":M} if the OS capped us
         self.codec = ""                    # probed: "hevc (main10)" / "h264 ..."
         self.log = collections.deque(maxlen=40)   # ffmpeg stderr tail
+        # R58: corrupt-frame line counters (see CORRUPT_LINE_RES) and the
+        # transcode speed governor state. speed_last is the newest speed=
+        # sample from ffmpeg's own stats; slow_since is when it first went
+        # under SPEED_FLOOR; tier indexes TRANSCODE_TIERS.
+        self.corrupt = dict((k, 0) for k, _ in CORRUPT_LINE_RES)
+        self.speed_last = None
+        self.slow_since = None
+        self.tier = 0
 
     @property
     def error(self):
@@ -4224,15 +4303,28 @@ class StreamSession(object):
                  "-i", udp_bind_url(self.source),
                  "-map", "0:v:0?", "-map", "0:a:0?", "-sn", "-dn"]
         if self.mode == "transcode" and ffmpeg_has_x264():
-            # MSE-safe video: Main profile, yuv420p, deinterlaced (IRIB 1080i),
-            # capped width for weak PCs, forced keyframes so hls.js can join
-            # mid-stream; without libx264 the session falls back to copy.
-            args += ["-c:v", "libx264", "-preset", "veryfast",
+            # MSE-safe video: Main profile, yuv420p, deinterlaced (IRIB 1080i)
+            # at tier 0 only, capped width for weak PCs, forced keyframes so
+            # hls.js can join mid-stream; without libx264 the session falls
+            # back to copy. R58: the settings are TRANSCODE_TIERS[self.tier] -
+            # the speed governor (_speed_note) steps a starving box down.
+            # The governor's input is -progress pipe:1: newline-separated
+            # key=value blocks on stdout, immune to -nostats and to the \r
+            # problem that made stderr stats unreadable, and present in every
+            # ffmpeg generation (NOT -stats_period: that option is 4.4+ and an
+            # unknown option is a fatal "ffmpeg will not start" on the 4.2.x
+            # build some field bundles carry - M2's lesson, same shape).
+            t = TRANSCODE_TIERS[min(self.tier, TRANSCODE_TIER_MAX)]
+            vf = "yadif=0:-1:1," if t["yadif"] else ""
+            args += ["-progress", "pipe:1",
+                     "-c:v", "libx264", "-preset", t["preset"],
                      "-tune", "zerolatency", "-profile:v", "main",
                      "-pix_fmt", "yuv420p", "-crf", "23",
-                     "-vf", "yadif=0:-1:1,scale='min(1280,iw)':-2",
+                     "-vf", vf + "scale='min(%d,iw)':-2" % t["width"],
                      "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
                      "-force_key_frames", "expr:gte(t,n_forced*2)"]
+            if t["fps"]:
+                args += ["-r", str(t["fps"])]
         else:
             self.mode = "copy"
             args += ["-c:v", "copy"]
@@ -4245,9 +4337,15 @@ class StreamSession(object):
                  "delete_segments+append_list+independent_segments",
                  "-hls_segment_filename", os.path.join(self.dir, "seg%05d.ts"),
                  self.playlist]
+        # R58: a transcode session reports speed= through -progress on
+        # stdout; everything else keeps stdout at DEVNULL (R52: the HLS
+        # directory is the byte counter).
+        want_progress = ("-progress" in args)
         try:
             self.proc = subprocess.Popen(
-                args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                args,
+                stdout=subprocess.PIPE if want_progress else subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 # external review item ج‑۱b (round 50): see direct_env() - an
                 # inherited http_proxy makes ffmpeg tunnel the head-end request
                 # through it and every remuxed channel dies with exit 145.
@@ -4260,7 +4358,26 @@ class StreamSession(object):
         # forever mid-remux - which on a chatty stream looks exactly like
         # "Decoding video failed!" in the browser. Drain it, keep the tail.
         threading.Thread(target=self._drain, daemon=True, name="ff-stderr").start()
+        if want_progress:
+            threading.Thread(target=self._drain_progress, daemon=True,
+                             name="ff-progress").start()
         return True
+
+    def _drain_progress(self):
+        """R58: read ffmpeg's -progress pipe:1 blocks (key=value per line,
+        'progress=continue|end' terminating each). Only speed= matters - it
+        feeds the transcode governor. Everything else is dropped so a
+        0.5 s cadence cannot flood anything."""
+        try:
+            for raw in iter(self.proc.stdout.readline, b""):
+                try:
+                    txt = raw.decode("utf-8", "replace").strip()
+                except Exception:
+                    continue
+                if txt.startswith("speed="):
+                    self._speed_note(txt)
+        except Exception:
+            pass
 
     def _drain(self):
         """Keep the stderr tail for diagnostics AND read the real codec out
@@ -4288,6 +4405,9 @@ class StreamSession(object):
                         self.codec = " / ".join(x for x in (v, a) if x)
                         continue
                 if txt.startswith("frame="):
+                    # R58: progress spam stays out of the tail, but speed= is
+                    # the transcode governor's ONLY input - sample it first.
+                    self._speed_note(txt)
                     continue          # progress spam: keep the tail readable
                 if self.rcvbuf is None:
                     mb = RCVBUF_RE.search(txt)
@@ -4305,9 +4425,83 @@ class StreamSession(object):
                 if ("continuity check failed" in low or "packet corrupt" in low
                         or "non-monotonous dts" in low):
                     self.continuity += 1
+                for _ck, _cr in CORRUPT_LINE_RES:
+                    if _cr.search(txt):
+                        self.corrupt[_ck] += 1
                 self.log.append(txt)
         except Exception:
             pass
+
+    def _speed_note(self, txt):
+        """R58: one ffmpeg stats line ("frame= ... speed=0.8x"). A LIVE
+        transcode under 1.0x is losing ground against real time; the kernel
+        socket buffer absorbs the difference until it overflows, and on the
+        field box that overflow WAS the grey-frame incident (91 UDP
+        InErrors / 90 s, corrupt NALs, NIC counters clean). Sustained
+        SPEED_LOW_SECS under SPEED_FLOOR steps the session one
+        TRANSCODE_TIERS rung lighter - measured, not guessed."""
+        m = SPEED_RE.search(txt)
+        if not m:
+            return
+        try:
+            v = float(m.group(1))
+        except ValueError:
+            return
+        self.speed_last = v
+        now = time.time()
+        if v >= SPEED_FLOOR:
+            self.slow_since = None
+            return
+        if self.slow_since is None:
+            self.slow_since = now
+        elif (now - self.slow_since) >= SPEED_LOW_SECS:
+            self.slow_since = None
+            self._tier_relaunch(v)
+
+    def _tier_relaunch(self, speed):
+        if self.mode != "transcode" or self.tier >= TRANSCODE_TIER_MAX:
+            return
+        self.tier += 1
+        t = TRANSCODE_TIERS[min(self.tier, TRANSCODE_TIER_MAX)]
+        extra = (" - this channel is too heavy for this PC; play its SD "
+                 "version if the light tier is still not real-time"
+                 if self.tier >= TRANSCODE_TIER_MAX else "")
+        fps = ", %dfps" % t["fps"] if t["fps"] else ""
+        CONNECTION.note("stream %s: transcode speed=%.2fx under %.2f for "
+                        "%ds - stepping down to tier %s (preset %s%s)%s"
+                        % (self.key, speed, SPEED_FLOOR, SPEED_LOW_SECS,
+                           t["name"], t["preset"], fps, extra))
+        try:
+            STREAMS.tier_hint[self.source] = self.tier
+        except Exception:
+            pass
+        threading.Thread(target=self._relaunch, daemon=True,
+                         name="ff-tier").start()
+
+    def _relaunch(self):
+        """Shared body of the copy->transcode escalation and the R58 tier
+        step-down: stop, clear the half-built segments (append_list would
+        otherwise resume a playlist whose early segments were deleted), and
+        start() again with the session's CURRENT mode/tier. Deliberately not
+        counted in restarts: the budget is for FAILURE restarts, and a
+        quality step on a slow box must not starve a later real recovery."""
+        self.restarting = True
+        self.stop()
+        try:
+            for ent in os.listdir(self.dir):
+                if ent == "index.m3u8" or ent.endswith(".ts"):
+                    try:
+                        os.remove(os.path.join(self.dir, ent))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        time.sleep(0.5)
+        self.proc = None
+        self.restarting = False
+        self.error = None
+        self.started = time.time()
+        self.start()
 
     def _maybe_escalate(self, banner):
         """The banner says the video codec can never ride MSE from a copied
@@ -4328,23 +4522,13 @@ class StreamSession(object):
                          name="ff-escalate").start()
 
     def _restart_transcode(self):
-        self.restarting = True
-        self.stop()
+        # R58: inherit the box's measured tier - a replaced session on a PC
+        # already proven too slow for tier 0 must not re-pay the 20 s probe.
         try:
-            for ent in os.listdir(self.dir):
-                if ent == "index.m3u8" or ent.endswith(".ts"):
-                    try:
-                        os.remove(os.path.join(self.dir, ent))
-                    except OSError:
-                        pass
-        except OSError:
+            self.tier = max(self.tier, STREAMS.tier_hint.get(self.source, 0))
+        except Exception:
             pass
-        time.sleep(0.5)
-        self.proc = None
-        self.restarting = False
-        self.error = None
-        self.started = time.time()
-        self.start()
+        self._relaunch()
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -4617,7 +4801,46 @@ class StreamEngine(object):
     def __init__(self):
         self.sessions = {}
         self.lock = threading.RLock()
+        # R58: per-source transcode tier memory + the UDP InErrors sampler
+        # state (see udp_in_errors / _udp_track).
+        self.tier_hint = {}
+        self._udp_last = None      # (ts, in_errors)
+        self._udp_delta = None
+        self._udp_rate = None
+        self._udp_at = None
         threading.Thread(target=self._reaper, daemon=True).start()
+
+    def _apply_tier_hint(self, s):
+        """R58: a REPLACED session inherits the tier its source escalated
+        to, so a watchdog restart on a weak box does not spend another
+        20 s rediscovering what was already measured."""
+        try:
+            t = self.tier_hint.get(s.source, 0)
+            if t and s.mode == "transcode":
+                s.tier = t
+        except Exception:
+            pass
+
+    def _udp_track(self):
+        """R58: kernel UDP InErrors total plus delta/rate since the previous
+        /api/streams poll. On Windows this is the ONLY counter that sees the
+        drops a starving transcode causes (the pthread-less bundled ffmpeg
+        reports no fifo overruns there), which is what made the field
+        capture's 91-drops-in-90-s visible at all."""
+        now = time.time()
+        val = udp_in_errors()
+        if val is None:
+            return None
+        if self._udp_last is not None:
+            ts0, v0 = self._udp_last
+            self._udp_delta = max(0, val - v0)
+            dt = now - ts0
+            self._udp_rate = (round(self._udp_delta / dt * 60.0, 1)
+                              if dt > 0.5 else None)
+            self._udp_at = int(dt)
+        self._udp_last = (now, val)
+        return {"in_errors": val, "delta": self._udp_delta,
+                "rate_per_min": self._udp_rate, "window_s": self._udp_at}
 
     def _reaper(self):
         while True:
@@ -4752,6 +4975,7 @@ class StreamEngine(object):
                 # continuity (hls.js would stall on a media-sequence reset), the
                 # retry after a recorded failure must start from an empty dir.
                 s = StreamSession(key, source, protocol, mode, clean=stale)
+                self._apply_tier_hint(s)
                 self.sessions[key] = s
                 if stale:
                     append_log("STREAM retry %s: stale failure replaced after "
@@ -4830,6 +5054,12 @@ class StreamEngine(object):
                 "secs_since_restart": (int(time.time() - s.last_restart_at)
                                        if s.last_restart_at else None),
                 "overruns": s.overruns, "continuity_errors": s.continuity,
+                "corrupt_lines": sum(s.corrupt.values()),
+                "corrupt_detail": dict(s.corrupt),
+                "transcode_tier": s.tier,
+                "transcode_tier_name": TRANSCODE_TIERS[
+                    min(s.tier, TRANSCODE_TIER_MAX)]["name"],
+                "speed_last": s.speed_last,
                 "bytes_in": s.bytes_in,
                 "socket_timeout_s": s.socket_timeout_us() // 1000000,
                 "stall_grace_s": s.stall_grace(),
@@ -5721,6 +5951,13 @@ class Handler(BaseHTTPRequestHandler):
                 # from here; without this route every diagnosis line in the
                 # overlay was silently empty.
                 return self._json(STREAMS.status())
+            if path == "/api/udpstats":
+                # R58: kernel UDP InErrors total + delta since the previous
+                # poll (null off Windows). /api/streams keeps its list shape
+                # on purpose - this counter is box-wide, not per-session, so
+                # it gets its own route instead of breaking every consumer
+                # of the array (app.js loss monitor, FIELD_DIAG, test_r51).
+                return self._json(STREAMS._udp_track() or {})
             if path == "/api/m3u":
                 d = load_m3u()
                 if q.get("refresh", ["0"])[0] in ("1", "true"):

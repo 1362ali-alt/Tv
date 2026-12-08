@@ -2250,10 +2250,40 @@ async function lossMonitorTick() {
       .filter((x) => x.protocol === "udp")
       .sort((a, b) => (a.idle_s || 0) - (b.idle_s || 0))[0];
     if (!mine) return;
-    const lost = (mine.continuity_errors || 0) + (mine.overruns || 0);
+    /* R58 (field capture FIELDDIAG-20261207-212911): on Windows the
+       bundled ffmpeg has no pthread, so fifo overruns are never reported
+       and "Continuity check failed" only prints at debug - both counters
+       this monitor watched stayed 0 through the grey-frame incident. The
+       witnesses that DO move on that box are the corrupt-frame lines the
+       backend now counts (corrupt_lines) and the kernel's own UDP InErrors
+       (/api/udpstats). Watch all of them or keep being blind exactly where
+       it mattered. */
+    const lost = (mine.continuity_errors || 0) + (mine.overruns || 0) +
+      (mine.corrupt_lines || 0);
+    let ud = 0;
+    try {
+      const ru = await fetch("/api/udpstats");
+      if (ru.ok) {
+        const uj = await ru.json();
+        if (uj && typeof uj.in_errors === "number") {
+          if (S._udpPrev != null) ud = Math.max(0, uj.in_errors - S._udpPrev);
+          S._udpPrev = uj.in_errors;
+        }
+      }
+    } catch (e) {}
     if (S._lossPrev == null) { S._lossPrev = lost; return; }
-    const dl = lost - S._lossPrev; S._lossPrev = lost;
+    const dl = (lost - S._lossPrev) + ud; S._lossPrev = lost;
     const bk = String((((S.playerCtx || {}).item) || {}).id ?? "");
+    /* R58: when the backend's speed governor stepped the transcode down,
+       say so once per channel - the alternative was grey blocks and no
+       explanation (the 2026-12-07 field photo). */
+    if ((mine.transcode_tier || 0) > 0 && !S._tierSaid) {
+      S._tierSaid = true;
+      toast(t("heavy_channel",
+        "این کانال برای این کامپیوتر سنگین است (HEVC/HD) - برنامه کیفیت " +
+        "را یک پله سبک کرد تا تصویر زنده بماند؛ اگر باز هم کند بود، نسخهٔ " +
+        "SD همان شبکه را انتخاب کنید"));
+    }
     if (dl >= 16) {
       S._lossQuiet = 0;
       S._lossSaid = S._lossSaid || {};
@@ -2279,6 +2309,9 @@ async function playItem(item, opts) {
      fresh attempt at a channel. */
   S._hlsRecovTs = [];
   S._lossPrev = null; S._lossQuiet = 0;
+  /* R58: a fresh channel attempt gets its own weak-box verdict and its own
+     udp-drop baseline (see lossMonitorTick). */
+  S._tierSaid = false; S._udpPrev = null;
   if (!(opts && opts.keepMode)) S.playerCtx.mode = "";
   /* H8: endRetried belongs with mcRetried - it must survive the automatic
      recovery chain (which passes keepRetry) but be cleared for any fresh,
