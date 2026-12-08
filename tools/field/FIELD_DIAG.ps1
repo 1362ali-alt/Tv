@@ -1,5 +1,5 @@
 ﻿<#
-FIELD_DIAG r6 - PARDIK IPTV field evidence collector (round 59)
+FIELD_DIAG r7 - PARDIK IPTV field evidence collector (round 60)
 Put FIELD_DIAG.bat + FIELD_DIAG.ps1 INSIDE the PARDIK-SMART-IPTV folder
 (next to PARDIK-SMART-IPTV.bat and STOP.bat), start the app, put TV3 HD on,
 double-click FIELD_DIAG.bat (NOT the .ps1 - the .bat handles the policy).
@@ -26,6 +26,15 @@ r6 fixes what that capture exposed about the TOOL itself:
     settle?" is answered by the zip and not by memory;
   * the bench temp dir is deleted through .NET, which survives the 8.3 short
     path in %TEMP% (r5 left a TerminatingError in the transcript).
+r7 teaches the bench about INTERLACED feeds (round 60). The probe banner
+already carries the field order ("(top first)", "(bottom coded first
+(swapped))"), and since round 60 the app deinterlaces such a feed on every
+transcode tier - bwdif (yadif if the build lacks it) ahead of fps=25 and
+scale. A bench that omitted the deinterlacer on an interlaced channel
+measured a recipe the app no longer runs and over-rated the box, which is
+exactly the GEM Classic/Life/Film/Fit family the 2026-12-08 photos combed
+on. r7 prepends the same filter when the banner says interlaced, names it
+in the transcript, and leaves progressive feeds on the plain tier recipe.
 CONTROL RUN: run the tool once on TV3 HD and once on an H.264/SD channel
 (-Group ip:port of the SD channel) and compare the Receive Errors deltas.
 Optional switches (normally NOT needed):
@@ -41,7 +50,7 @@ param(
   [switch]$AB
 )
 
-$VERSION = "r6"
+$VERSION = "r7"
 $ErrorActionPreference = "Continue"
 $ProgressPreference = "SilentlyContinue"
 $ts  = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -315,6 +324,24 @@ try {
         $overN = ([regex]::Matches($body, "[Cc]ircular buffer overrun|max overrun")).Count
         $streamLine = ($body -split "`n" | Select-String "Stream #0:0" | Select-Object -First 1)
         Note ("probe codec: " + $streamLine)
+        # r7: field order rides the same banner line the app parses
+        # (INTERLACED_RE in iptv_backend.py). The bench must deinterlace
+        # exactly when the app does, or its speed number measures a
+        # recipe nobody runs.
+        $script:deint = ""
+        $script:feedInterlaced = $false
+        if ($body -match "(top|bottom) (coded )?first( \(swapped\))?\)") {
+          $script:feedInterlaced = $true
+          $flist = cmd /c """$ff"" -hide_banner -filters 2>&1"
+          if (($flist | Out-String) -match "(?m)^\s*\S+\s+bwdif\s+V->V") {
+            $script:deint = "bwdif=0:-1:1,"
+          } elseif (($flist | Out-String) -match "(?m)^\s*\S+\s+yadif\s+V->V") {
+            $script:deint = "yadif=0:-1:1,"
+          }
+          Note ("probe field order: INTERLACED - the bench prepends " + ($script:deint -replace ",$", "") + " like the app's round-60 recipe")
+        } else {
+          Note "probe field order: progressive (or unstated) - the bench runs the plain tier recipe"
+        }
         Note ("probe continuity-lines=" + $contN + " overrun-lines=" + $overN)
         break
       }
@@ -345,9 +372,12 @@ try {
       # recipe encoded every frame anyway). tier0/veryfast/1280 measured
       # speed=0.593x on the field box on 2026-12-08 and is not repeated -
       # the question now is which fallback tier this PC can hold.
+      if ($null -eq $script:deint) { $script:deint = "" }
+      $benchVf = $script:deint + "fps=25,scale='min(960,iw)':-2"
+      Note ("bench -vf for BOTH tiers (r7): " + $benchVf)
       $benches = @(
-        @{ tag = "tier1-light-superfast-960-fps25"; extra = @("-preset", "superfast", "-vf", "fps=25,scale='min(960,iw)':-2") },
-        @{ tag = "tier2-tiny-ultrafast-960-fps25"; extra = @("-preset", "ultrafast", "-vf", "fps=25,scale='min(960,iw)':-2") }
+        @{ tag = "tier1-light-superfast-960-fps25"; extra = @("-preset", "superfast", "-vf", $benchVf) },
+        @{ tag = "tier2-tiny-ultrafast-960-fps25"; extra = @("-preset", "ultrafast", "-vf", $benchVf) }
       )
       $script:benchSpeed = @()
       foreach ($b in $benches) {

@@ -2951,6 +2951,65 @@ def ffmpeg_has_x264():
     return has
 
 
+_BWDIF = {"has": None}
+
+
+def ffmpeg_has_bwdif():
+    """R60: the deinterlacer an interlaced head-end feed needs. bwdif is the
+    same algorithm family as yadif but measurably cheaper per frame, which
+    matters on the box that already spends 171% of 400% CPU on a transcode;
+    it has shipped in ffmpeg since 3.0, but 'since' is not 'every build the
+    field carries', so ask once and cache, exactly like ffmpeg_has_x264().
+    A build without it falls back to yadif, never to no deinterlacer."""
+    if _BWDIF["has"] is not None:
+        return _BWDIF["has"]
+    has = False
+    ff = FFMPEG or None
+    if not ff:
+        try:
+            ff = find_ffmpeg()
+        except Exception:
+            ff = None
+    if ff:
+        try:
+            out = subprocess.run([ff, "-hide_banner", "-filters"],
+                                 capture_output=True, timeout=15,
+                                 creationflags=getattr(subprocess,
+                                                       "CREATE_NO_WINDOW", 0))
+            for line in (out.stdout or b"").splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] == b"bwdif" \
+                        and parts[2].startswith(b"V->V"):
+                    has = True
+                    break
+        except Exception:
+            has = False
+    _BWDIF["has"] = has
+    return has
+
+
+# R60 (field photos 2026-12-08, GEM Classic/Life/Film/Fit HD + Persiana
+# Sport 39): the pictures the resident sent are interlace COMBING - static
+# areas clean, moving edges doubled with horizontal teeth one field line
+# apart. ffmpeg's own stream banner carries the field order in the pixel-
+# format parenthesis, on the very line _drain() already parses:
+#   Stream #0:0[0x100]: Video: h264 (High), yuv420p(tv, bt709, top first),
+#   1920x1080 [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 90k tbn
+# so interlaced costs no second probe (the same banner that decides MSE
+# safety decides this). A copied interlaced stream reaches Edge's MSE as
+# interlaced frames and the browser displays them combed - it does not
+# deinterlace - which is also how a field-coded (PAFF) channel can die
+# outright instead of combing (GEM Rubix/Entertainment, Persiana Irania).
+# Measured spellings on ffmpeg 9 (vendor/ffmpeg9, -flags +ildct+ilme
+# fixture): "(tv, bottom coded first (swapped))" on the encode side and
+# "(top first)" / "(bottom first)" on decoded feeds; progressive feeds say
+# "(progressive)" or "(tv, bt709, progressive)". One regex for all four
+# interlaced spellings, verified against both in test_r60_interlace.py.
+INTERLACED_RE = re.compile(
+    r"\b(top|bottom)\s+(?:coded\s+)?first\s*(?:\(swapped\))?\s*\)", re.I)
+PROGRESSIVE_RE = re.compile(r"\bprogressive\s*\)", re.I)
+
+
 # Codec banners MSE can never play from a copied TS.
 #
 # H2 (round 44): the comment that used to sit here claimed the banner carries
@@ -3006,6 +3065,14 @@ RCVBUF_RE = re.compile(
 # output frame rate and drops the deinterlacer (a progressive 1080p50 feed
 # pays yadif for nothing - the cap is applied by an `fps=` FILTER, never by
 # the output `-r` option, see the R59 note in start()); tier 2 goes ultrafast.
+# R60 corrects the parenthesised premise above: the banner DOES tell
+# interlaced from progressive ("(top first)" vs "(progressive)"), so the
+# deinterlacer is no longer a tier-0 guess - an interlaced source keeps a
+# deinterlacer (bwdif, yadif only as the fallback) on EVERY tier, including
+# the ones the governor steps down to. Tier 0 still carries yadif for the
+# half-second before the banner arrives (a relaunch to drop it would cost
+# the viewer a hiccup on every progressive channel); below tier 0 a
+# progressive source pays for no deinterlacer at all.
 # The step is announced in
 # backend.log and via /api/streams so the resident is told the channel is
 # heavier than this PC instead of watching grey blocks in silence.
@@ -4082,6 +4149,15 @@ class StreamSession(object):
         self.speed_last = None
         self.slow_since = None
         self.tier = 0
+        # R60: field order as read out of ffmpeg's own stream banner (None
+        # until the banner arrives), whether the RUNNING recipe carries a
+        # deinterlacer and under which filter name, and the one-shot guard
+        # for the relaunch that adds one when a live transcode turns out to
+        # be interlaced after its recipe was already built.
+        self.interlaced = None
+        self.deint_on = False
+        self.deint_name = ""
+        self.deint_fixed = False
 
     @property
     def error(self):
@@ -4336,7 +4412,21 @@ class StreamSession(object):
             # unknown option is a fatal "ffmpeg will not start" on the 4.2.x
             # build some field bundles carry - M2's lesson, same shape).
             t = TRANSCODE_TIERS[min(self.tier, TRANSCODE_TIER_MAX)]
-            vf = "yadif=0:-1:1," if t["yadif"] else ""
+            # R60: the deinterlacer follows the FEED, not the tier. The
+            # banner's field order ("(top first)" / "(progressive)") is what
+            # decides; tier 0 keeps yadif for the pre-banner half-second and
+            # as the fallback for a banner that says neither. bwdif first
+            # because it is the cheaper deinterlacer on a box measured at
+            # 171% of 400% CPU, yadif when the build lacks it, and never
+            # "no deinterlacer at all" on a source that is interlaced -
+            # that is exactly what combed the GEM channels in the field
+            # photos of 2026-12-08.
+            self.deint_name = ""
+            if self.interlaced or t["yadif"]:
+                self.deint_name = ("bwdif" if ffmpeg_has_bwdif()
+                                   else "yadif")
+            vf = (self.deint_name + "=0:-1:1,") if self.deint_name else ""
+            self.deint_on = bool(self.deint_name)
             # R59: the frame-rate cap goes in the FILTER chain, ahead of
             # scale, never as the output "-r" option. Field measurement on
             # the box that greyed out (ffmpeg 4.2.x, Lavf58.29.100): with
@@ -4363,6 +4453,8 @@ class StreamSession(object):
                      "-force_key_frames", "expr:gte(t,n_forced*2)"]
         else:
             self.mode = "copy"
+            self.deint_on = False
+            self.deint_name = ""
             args += ["-c:v", "copy"]
         args += ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
                  "-af", "aresample=async=1:first_pts=0",
@@ -4432,7 +4524,17 @@ class StreamSession(object):
                     if m:
                         v = m.group(1).strip()
                         self.codec = " / ".join(x for x in (v, a) if x)
+                        # R60: the field order sits in the pixel-format
+                        # parenthesis of this same banner line - read it
+                        # BEFORE the escalation decision, because an
+                        # interlaced feed is a second reason a copied
+                        # stream can never look right in a browser.
+                        if INTERLACED_RE.search(txt):
+                            self.interlaced = True
+                        elif PROGRESSIVE_RE.search(txt):
+                            self.interlaced = False
                         self._maybe_escalate(txt)
+                        self._maybe_deint_fix()
                         continue
                 if not a:
                     m = re.search(r"Audio: ([^,\r\n]+)", txt)
@@ -4547,20 +4649,56 @@ class StreamSession(object):
     def _maybe_escalate(self, banner):
         """The banner says the video codec can never ride MSE from a copied
         TS (HEVC / MPEG-2 / 10-bit): restart THIS session in transcode mode
-        instead of leaving the browser to die on error 3."""
+        instead of leaving the browser to die on error 3. R60 adds the
+        second reason a copied stream cannot be watched: the banner says
+        the feed is INTERLACED. MSE does not deinterlace, so a copied 1080i
+        feed reaches the video element as interlaced frames and every
+        moving edge shows both fields at once (the combing in the field
+        photos of 2026-12-08); a field-coded H.264 feed can even fail
+        decode outright, which is a channel that 'never plays'."""
         if self.mode != "copy" or self.escalated:
             return
-        if not BAD_VIDEO_RE.search(banner or ""):
+        bad = BAD_VIDEO_RE.search(banner or "")
+        if not bad and self.interlaced is not True:
             return
         if not ffmpeg_has_x264():
             CONNECTION.note("escalation skipped: no libx264 in ffmpeg")
             return
         self.escalated = True
         self.mode = "transcode"
-        CONNECTION.note("stream %s: codec %r not MSE-safe - restarting in "
-                        "transcode mode" % (self.key, banner[:60]))
+        if bad:
+            CONNECTION.note("stream %s: codec %r not MSE-safe - restarting in "
+                            "transcode mode" % (self.key, banner[:60]))
+        else:
+            CONNECTION.note("stream %s: banner says interlaced (%r) - a "
+                            "copied stream reaches MSE combed, or dies on "
+                            "field-coded H.264; restarting in transcode "
+                            "mode with a deinterlacer"
+                            % (self.key, banner[:60]))
         threading.Thread(target=self._restart_transcode, daemon=True,
                          name="ff-escalate").start()
+
+    def _maybe_deint_fix(self):
+        """R60: a session whose transcode recipe was built BEFORE its banner
+        arrived - tier 1/2 on a box the governor already stepped down, or a
+        direct mode=transcode replay - carries no deinterlacer in -vf. If
+        the banner then says interlaced, rebuild ONCE: a relaunch at the
+        banner (before the first segment, most of the time) costs a
+        fraction of a second, combing costs the whole session."""
+        if self.mode != "transcode" or self.interlaced is not True:
+            return
+        if self.deint_on or self.deint_fixed:
+            return
+        if not self.alive() or not ffmpeg_has_x264():
+            return
+        self.deint_fixed = True
+        CONNECTION.note("stream %s: banner says interlaced but the running "
+                        "tier-%d recipe has no deinterlacer - relaunching "
+                        "once with %s"
+                        % (self.key, self.tier,
+                           "bwdif" if ffmpeg_has_bwdif() else "yadif"))
+        threading.Thread(target=self._relaunch, daemon=True,
+                         name="ff-deint").start()
 
     def _restart_transcode(self):
         # R58: inherit the box's measured tier - a replaced session on a PC
@@ -5106,6 +5244,7 @@ class StreamEngine(object):
                 "stall_grace_s": s.stall_grace(),
                 "idle_s": int(time.time() - s.last_use),
                 "mode": s.mode, "escalated": s.escalated,
+                "interlaced": s.interlaced, "deint": s.deint_name,
                 "rcvbuf": s.rcvbuf,
                 "log": list(s.log)[-6:],
             } for s in self.sessions.values()]
