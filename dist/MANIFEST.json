@@ -4,7 +4,16 @@
   "sha256": "cb45480fbf62257f748e372a1a0eba637df1fd79d45e0d4d404474aad15985c9",
   "size": 99762302,
   "commit": "53812f8",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-2.7.2.06-53812f8.zip"
+  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-2.7.2.06-53812f8.zip",
+  "md5": "1af599afc81a73e49a355d3925fee3ce",
+  "entries": 953,
+  "drive_id": "1evpNRux3sYt_AZm5JumJPfnWkTk2NbFj",
+  "drive_url": "https://drive.google.com/file/d/1evpNRux3sYt_AZm5JumJPfnWkTk2NbFj/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=1evpNRux3sYt_AZm5JumJPfnWkTk2NbFj",
+  "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-PORTABLE-2.7.2.06-53812f8.zip",
+  "in_git": false,
+  "in_git_reason": "build outputs are Drive-only (round 47 H9 policy: dist/* is gitignored except MANIFEST.json, the FIELD_DIAG zips and the APK source bundles)",
+  "url_status": "DEAD BY DESIGN - 404. `url`/`github_raw_url` point at raw.githubusercontent.com for a file that .gitignore keeps out of git; `gh api repos/1362ali-alt/Tv/contents/dist?ref=arena/8d696e12-tv` lists MANIFEST.json, the three PARDIK-FIELD-DIAG-*.zip and the APK bundles only. Use drive_download. The key is left pointing at the dead URL on purpose: see update_path_defect - making it live without fixing the flavour key would let a slim install swap itself for the 99 MB portable flavour."
  },
  "commit": "53812f8",
  "source": {
@@ -12,21 +21,48 @@
   "sha256": "3e32577c5f09cffb112e46a79e61254420569899741d137ce0ba158454142c93",
   "size": 12877859,
   "commit": "53812f8",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-SOURCE-53812f8.zip"
+  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-SOURCE-53812f8.zip",
+  "md5": "d8197581cc3b97f46f8060740df7c22f",
+  "entries": 558,
+  "drive_id": "1RlrPFYDuHTa79cZCRAGmfJt4RuxheCFN",
+  "drive_url": "https://drive.google.com/file/d/1RlrPFYDuHTa79cZCRAGmfJt4RuxheCFN/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=1RlrPFYDuHTa79cZCRAGmfJt4RuxheCFN",
+  "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-SOURCE-53812f8.zip",
+  "in_git": false,
+  "in_git_reason": "build outputs are Drive-only (round 47 H9 policy: dist/* is gitignored except MANIFEST.json, the FIELD_DIAG zips and the APK source bundles)",
+  "url_status": "DEAD BY DESIGN - 404. `url`/`github_raw_url` point at raw.githubusercontent.com for a file that .gitignore keeps out of git; `gh api repos/1362ali-alt/Tv/contents/dist?ref=arena/8d696e12-tv` lists MANIFEST.json, the three PARDIK-FIELD-DIAG-*.zip and the APK bundles only. Use drive_download. The key is left pointing at the dead URL on purpose: see update_path_defect - making it live without fixing the flavour key would let a slim install swap itself for the 99 MB portable flavour."
  },
  "slim": {
   "name": "PARDIK-IPTV-SLIM-2.7.2.06-53812f8.zip",
   "sha256": "159137a08019465ec57a34c4cf0ff722e3c80bc20832a744d86dd3f393c98b0f",
   "size": 45845373,
   "commit": "53812f8",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-SLIM-2.7.2.06-53812f8.zip"
+  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-SLIM-2.7.2.06-53812f8.zip",
+  "md5": "52e22a5e2ede9575c66645aefc38ba1f",
+  "entries": 583,
+  "drive_id": "1NxVfh2P6Y25732AE_fgtl6jd91zAlRci",
+  "drive_url": "https://drive.google.com/file/d/1NxVfh2P6Y25732AE_fgtl6jd91zAlRci/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=1NxVfh2P6Y25732AE_fgtl6jd91zAlRci",
+  "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-IPTV-SLIM-2.7.2.06-53812f8.zip",
+  "in_git": false,
+  "in_git_reason": "build outputs are Drive-only (round 47 H9 policy: dist/* is gitignored except MANIFEST.json, the FIELD_DIAG zips and the APK source bundles)",
+  "url_status": "DEAD BY DESIGN - 404. `url`/`github_raw_url` point at raw.githubusercontent.com for a file that .gitignore keeps out of git; `gh api repos/1362ali-alt/Tv/contents/dist?ref=arena/8d696e12-tv` lists MANIFEST.json, the three PARDIK-FIELD-DIAG-*.zip and the APK bundles only. Use drive_download. The key is left pointing at the dead URL on purpose: see update_path_defect - making it live without fixing the flavour key would let a slim install swap itself for the 99 MB portable flavour."
  },
  "hotel": {
   "name": "PARDIK-SMART-IPTV-Win10-x64-2.7.2.06-53812f8.zip",
   "sha256": "53dc769a8275843e60e9951d19a1e1be28c40b5f6e7cbe1ab0ff018882b1084c",
   "size": 12528173,
   "commit": "53812f8",
-  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-SMART-IPTV-Win10-x64-2.7.2.06-53812f8.zip"
+  "url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-SMART-IPTV-Win10-x64-2.7.2.06-53812f8.zip",
+  "md5": "2f6f2bce8a20ce5e3bb6c3510d1dd530",
+  "entries": 521,
+  "drive_id": "19U2IXB8tBAV3McVXKciccK1FR15jd2Rj",
+  "drive_url": "https://drive.google.com/file/d/19U2IXB8tBAV3McVXKciccK1FR15jd2Rj/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=19U2IXB8tBAV3McVXKciccK1FR15jd2Rj",
+  "github_raw_url": "https://raw.githubusercontent.com/1362ali-alt/Tv/arena/8d696e12-tv/dist/PARDIK-SMART-IPTV-Win10-x64-2.7.2.06-53812f8.zip",
+  "in_git": false,
+  "in_git_reason": "build outputs are Drive-only (round 47 H9 policy: dist/* is gitignored except MANIFEST.json, the FIELD_DIAG zips and the APK source bundles)",
+  "url_status": "DEAD BY DESIGN - 404. `url`/`github_raw_url` point at raw.githubusercontent.com for a file that .gitignore keeps out of git; `gh api repos/1362ali-alt/Tv/contents/dist?ref=arena/8d696e12-tv` lists MANIFEST.json, the three PARDIK-FIELD-DIAG-*.zip and the APK bundles only. Use drive_download. The key is left pointing at the dead URL on purpose: see update_path_defect - making it live without fixing the flavour key would let a slim install swap itself for the 99 MB portable flavour."
  },
  "apk_full_source": {
   "commit": "42d945b",
@@ -193,6 +229,62 @@
    "lines": 3193,
    "sections": "A-P",
    "note": "section P triages the 2026-12-05 field capture on cc36e1f with its measurement chain: the VLC-cone evidence that the picture half is upstream per-channel feed state, the measured cut-then-VLC chain, the eviction-safety measurement, and the round-52 instruments; byte-identical to analysis/DEFECTS_R39.md at 0a4f115."
+  },
+  "defect_register_r59": {
+   "path": "analysis/DEFECTS_R39.md",
+   "commit": "53812f8",
+   "size": 262360,
+   "md5": "d1d34f3dd7bf6c4110944994a97a780d",
+   "sha256": "787f088c2349cd000b958f00",
+   "lines": 3768,
+   "sections": "A-W",
+   "github": "https://github.com/1362ali-alt/Tv/blob/arena/8d696e12-tv/analysis/DEFECTS_R39.md",
+   "drive_id": "1wXyDBFGbezGmlPpkNrT8iu9Zbt9iKAux",
+   "drive_url": "https://drive.google.com/file/d/1wXyDBFGbezGmlPpkNrT8iu9Zbt9iKAux/view",
+   "drive_download": "https://drive.google.com/uc?export=download&id=1wXyDBFGbezGmlPpkNrT8iu9Zbt9iKAux",
+   "name_on_drive": "PARDIK-DEFECTS_R39-53812f8.md",
+   "permissions": "public, role=reader, allowFileDiscovery=false; md5 and size read back from Drive and matched",
+   "note": "section W is round 59: the second field capture read with round 58's own instruments, the two defects it exposed in round 58's own transcode recipe, the fps=25 filter fix with its measurements, the dts counter, the stderr-chatter filter, FIELD_DIAG r6, and what the round deliberately left alone. The same bytes ship inside PARDIK-SOURCE-53812f8.zip as PARDIK-SOURCE/DEFECTS_R39.md. The updater defect found this round is recorded in update_path_defect above rather than in section W, because W was already built into the bundle and the Drive snapshot by the time it was found; it goes into the register with the next round.",
+   "prior_snapshots": {
+    "r57_5ed0e6f": "1Yiq3mdkShxwVo4ZzwdNpq5VWbk-ifsMo",
+    "r58_db6361a": "10o7u2jgCwYtziMDAg7LU3t-F9l1BKMSc",
+    "r52_0a4f115": "1j_s6evqHDAxyT3tZvKEnicnK9ejWV93r",
+    "r51_410f484": "1tKh7LbH66qw2E8b7ZL6IgzAEyFWYIQJz"
+   }
   }
+ },
+ "field_diag": {
+  "name": "PARDIK-FIELD-DIAG-53812f8.zip",
+  "revision": "r6",
+  "commit": "53812f8",
+  "size": 10712,
+  "md5": "8d5e2859dcd021f968357962bb6c0e2a",
+  "sha256": "fb24b1537a0f0d30c350c506",
+  "entries": 3,
+  "contents": "FIELD_DIAG.bat (unchanged since r4), FIELD_DIAG.ps1 r6, README-FA.txt r6",
+  "in_git": true,
+  "drive_id": "1SC3xhZGf-VefHDCS9lnbG4VB-tZh9Poz",
+  "drive_url": "https://drive.google.com/file/d/1SC3xhZGf-VefHDCS9lnbG4VB-tZh9Poz/view",
+  "drive_download": "https://drive.google.com/uc?export=download&id=1SC3xhZGf-VefHDCS9lnbG4VB-tZh9Poz",
+  "one_click": "the standing rule: no field runbook may be a list of PowerShell commands. Double-click FIELD_DIAG.bat inside PARDIK-SMART-IPTV, wait ~5-6 minutes, send back the single FIELDDIAG-<timestamp>.zip it leaves on the Desktop.",
+  "prior_revisions": {
+   "r5": "1-pVYfPL11pQ4pDpLzi2d2DC7M12kMYfJ",
+   "r4": "1ZWkLwnpMCOVZienSHgyHgXHN9vICxSBn",
+   "r3": "1OrcA7lUipFGX-A15A0Gpye5tOcJ1-gW9",
+   "r2": "1mXG7_yUU8KO4tuhIKq4iXRZ24cCJvHnE",
+   "r1": "1RKZ6DKNQtPPJNxPF-jsDHL51JlZKZkr9"
+  },
+  "field_output_r5": "1wpBG2s0G0kl81tIqhVw_xjlz31kPNrrW (FIELDDIAG-20261207-212911, the capture round 58 was built from)",
+  "field_output_r5_second": "1rTHLqhoBP_XAHx6ZYfBUBzRTy_rIKg2l (FIELDDIAG-20261208-193634, the capture round 59 was built from)"
+ },
+ "round59_fixes": "R59 (commit 53812f8), built from the second field capture FIELDDIAG-20261208-193634 (DESKTOP-BI5U935, SLIM db6361a, TV3 HD = HEVC Main10 yuv420p10le 1080p50). What that zip said: the round-58 speed governor worked (backend.log: 'speed=0.76x under 0.97 for 20s - stepping down to tier light', later '... to tier tiny ... play its SD version'; /api/streams then held tier=2 tiny at speed_last=1.02..1.05x, restarts=0), kernel UDP Receive Errors fell from +91 to +25 per 90 s with the NIC counters still clean, the hardware is an i5-3337U (2 cores/4 threads, 1.8 GHz) with a GeForce GT 720M and an HD Graphics 4000 - neither decodes HEVC in hardware, so software decode is the ceiling - and ffmpeg.exe itself was at 171% of 400% CPU. An independent decode-only probe ran at speed=1.02x WHILE the app played at tier tiny, against 0.805x when the app sat at tier full. Three fixes: (1) the 25 fps cap moved from the output -r option into the -vf chain as fps=25 AHEAD of scale. On the field's ffmpeg 4.2.x (Lavf58.29.100) '-r 25' dropped nothing before the encoder - the tier-1 bench encoded 1473 frames for 29.5 s of 50 fps input, exactly what the 50 fps tier-0 bench encoded - and the muxer logged 'Application provided invalid, non monotonically increasing dts to muxer in stream 0' 736 times in that one bench, which is a colliding timestamp inside an HLS segment and matches the single picture-and-sound glitch the resident reported. Measured with showinfo at the end of the chain on a 4 s/50 fps clip: old shape 200 frames through the filters with dup=0 drop=98 at the output stage, new shape 100 frames and none dropped; 2.79x vs 1.93x. The tier-1 argument list verbatim then ran against the real hls muxer: rc=0, zero collisions, every segment non-empty and correctly published, output h264 Main/yuv420p/25 fps + AAC, speed= still arriving on -progress pipe:1 for the governor. (2) CORRUPT_LINE_RES gained a `dts` pattern covering both wordings ('non monotonically increasing dts' and 'non-monotonous dts') and the same wording left the continuity counter, because the page's loss monitor sums continuity_errors + overruns + corrupt_lines and one line in two homes would be reported twice. Before this, a session emitting 736 collisions reported continuity_errors=0 overruns=0. (3) HLS_OPEN_RE keeps the hls muxer's two-lines-per-segment 'Opening ... for writing' chatter out of the 40-line stderr ring; /api/streams exposes only its last 6 lines, so all four streams-*.json in that capture came back with 6/6 lines of chatter - about five seconds of history and no room for a warning. FIELD_DIAG went to r6: it benches the recipe the app actually runs (fps=25 inside -vf) for the two tiers the app actually falls back to, prints the LIVE tier/speed beside the bench verdict so a contended bench can no longer contradict an app that is keeping up (r5's summary.txt did exactly that: 'this PC cannot transcode' next to speed=1.02x), captures index.m3u8 and size-checks every segment it lists, samples the live row again after the bench (streams-5.json + udpstats-2.json), and deletes its bench temp dir through [IO.Directory]::Delete because Remove-Item -Recurse died on the 8.3 short path in %TEMP% (C:\\Users\\YAALI~1) and printed a TerminatingError. Tests: test_r59_fps_filter.py 46/0, test_r58_transcode_tiers.py 34/0 with two assertions updated for the new recipe shape, test_r51_review.py 169/0, all 18 python suites rc=0 plus p3 7/0 alone, six JS suites rc=0 (b6 26/0), smoke EXIT=0 ERRORS(0) on both a residential (:8799) and a hotel (:8802) backend restarted onto this code, pyflakes clean. Deliberately NOT done: no hwaccel path (that hardware has no HEVC decode at all), the toast still says 'play the SD version' without naming the channel (naming it needs the head-end channel list, and fetching it on the field box fans out a multicast probe over 186 channels exactly while CPU is being measured), and review item 5 (a python UDP reader feeding ffmpeg stdin) stays deferred - see analysis/DEFECTS_R39.md section W.",
+ "update_path_defect": {
+  "found_in": "round 59, while recording the Drive ids of these four bundles",
+  "status": "DOCUMENTED, NOT FIXED - and the reason is part of the record",
+  "summary": "The in-app self-updater can never succeed on any flavour, and one of its two failure modes is the safer one. update_check() picks key = 'portable' if portable_root() else APP_MODE; portable_root() is true when portable.flag sits beside the app, and BOTH the portable AND the slim bundles ship that flag (verified by listing the zips: portable.flag 1 in each, 0 in the hotel bundle). So a slim residential install - the field box - resolves to the manifest's 'portable' entry, and a hotel install resolves to 'hotel'.",
+  "failure_1_dead_url": "For portable/hotel/slim the entry exists, commit differs from BUILD_STAMP, so update_check() answers available=True and _update_loop() downloads e['url'] = raw.githubusercontent.com/.../dist/<bundle>.zip - a file .gitignore keeps out of git, so the request 404s and the update dies with an error. Fails safe: no swap script runs, the install is untouched. The user sees an offered update that always fails.",
+  "failure_2_wrong_flavour": "The trap behind it: if that url is simply made live (Drive download link) WITHOUT fixing the key, a 45 MB slim install downloads the 99 MB portable bundle and _update_loop's swap script runs 'rmdir /s /q' on the install directory before moving the new flavour in. That is why this manifest keeps url pointing at the dead raw link and publishes the working link under drive_download instead.",
+  "why_not_fixed_now": "The whole path is Windows-only (update_check() returns reason='not-windows' elsewhere), destructive by design, and cannot be exercised in this sandbox; the correct fix is a flavour field recorded at build time (build_info.json carries only commit+date today) plus a real key match plus a staged swap that verifies the extracted flavour before deleting anything. That deserves its own round with its own tests, not a ride-along.",
+  "workaround_in_use": "Field upgrades are manual and have been all along: download the flavour's drive_download link, extract, run PARDIK-SMART-IPTV.bat. Settings survive because _userdata sits inside the portable/slim folder."
  }
 }
